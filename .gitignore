@@ -133,3 +133,4 @@ Android.bp
 #
 # Ignore out dir
 out
+AnyKernel3/
