@@ -41,6 +41,7 @@ enum print_reason {
 
 #define DEFAULT_VOTER			"DEFAULT_VOTER"
 #define USER_VOTER			"USER_VOTER"
+#define USER_BYPASS_VOTER		"USER_BYPASS_VOTER"
 #define PD_VOTER			"PD_VOTER"
 #define DCP_VOTER			"DCP_VOTER"
 #define CP_VOTER			"CP_VOTER"
@@ -857,6 +858,16 @@ struct smb_charger {
 	bool			qc2_unsupported;
 	bool			check_vbus_once;
 	bool			unstandard_hvdcp;
+	bool			bypass_active;
+	struct mutex		bypass_lock;
+
+	/* Screen-On Fast Charge & USB Force Fast Charge */
+	struct notifier_block	screen_nb;
+	bool			screen_is_on;
+	int			screen_on_fast_charge;
+	int			raw_system_temp_level;
+	int			force_fast_charge;
+	int			force_fast_charge_ua;
 
 	/* extcon for VBUS / ID notification to USB for uUSB */
 	struct extcon_dev	*extcon;
@@ -1236,4 +1247,12 @@ struct usbpd *smb_get_usbpd(void);
 
 int smblib_init(struct smb_charger *chg);
 int smblib_deinit(struct smb_charger *chg);
+int smblib_set_bypass(struct smb_charger *chg, bool en);
+int smblib_set_screen_on_fast_charge(struct smb_charger *chg, int val);
+int smblib_get_screen_on_fast_charge(struct smb_charger *chg);
+int smblib_set_force_fast_charge(struct smb_charger *chg, int val);
+int smblib_get_force_fast_charge(struct smb_charger *chg);
+int smblib_screen_notifier_cb(struct notifier_block *nb,
+				unsigned long val, void *data);
 #endif /* __SMB5_CHARGER_H */
+
