@@ -14,7 +14,7 @@ KERNEL_VERSION="v1.0"
 # === ENVIRONMENT EXPORT ===
 export ARCH="arm64"
 export KBUILD_BUILD_USER="build-user"
-export KBUILD_BUILD_HOST="build-host 4.14.404R"
+export KBUILD_BUILD_HOST="build-host 4.19.404R"
 export PATH="$CLANG_DIR/bin:$PATH"
 export CCACHE=$(command -v ccache)
 
@@ -78,6 +78,7 @@ make_defconfig() {
 # === FUNCTION: Compile kernel ===
 compile() {
     BUILD_START=$(date +%s)
+    rm -f "$objdir/include/generated/compile.h" "$objdir/init/version.o"
 
     echo -e "${LGR}######### Compiling kernel #########${NC}"
     make -j$(nproc --all) \

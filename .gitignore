@@ -134,3 +134,5 @@ Android.bp
 # Ignore out dir
 out
 AnyKernel3/
+release/
+*.zip
