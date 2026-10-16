@@ -2388,6 +2388,31 @@ unlock:
 }
 EXPORT_SYMBOL(cpufreq_update_policy);
 
+void ki_cpufreq_reset_idle_floors(int mode)
+{
+	struct cpufreq_policy *policy;
+
+	for_each_active_policy(policy) {
+		struct cpufreq_policy new_policy;
+
+		down_write(&policy->rwsem);
+		if (policy_is_inactive(policy)) {
+			up_write(&policy->rwsem);
+			continue;
+		}
+
+		memcpy(&new_policy, policy, sizeof(*policy));
+		policy->user_policy.min = policy->cpuinfo.min_freq;
+		new_policy.min = policy->cpuinfo.min_freq;
+		new_policy.max = policy->user_policy.max;
+
+		cpufreq_set_policy(policy, &new_policy);
+
+		up_write(&policy->rwsem);
+	}
+}
+EXPORT_SYMBOL_GPL(ki_cpufreq_reset_idle_floors);
+
 /*********************************************************************
  *               BOOST						     *
  *********************************************************************/

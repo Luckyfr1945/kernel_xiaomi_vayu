@@ -28,6 +28,8 @@ struct sugov_tunables {
 	unsigned int hispeed_load;
 	unsigned int hispeed_freq;
 	bool pl;
+	unsigned int iowait_boost_max;
+	unsigned int floor_freq;
 };
 
 struct sugov_policy {
@@ -49,6 +51,7 @@ struct sugov_policy {
 	unsigned int next_freq;
 	unsigned int cached_raw_freq;
 	unsigned long hispeed_util;
+	unsigned long floor_util;
 	unsigned long max;
 
 	/* The next fields are only needed if fast switch cannot be used. */
@@ -315,6 +318,13 @@ static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 				   unsigned int flags)
 {
 	if (flags & SCHED_CPUFREQ_IOWAIT) {
+		if (sg_cpu->sg_policy && sg_cpu->sg_policy->tunables &&
+		    !READ_ONCE(sg_cpu->sg_policy->tunables->iowait_boost_max)) {
+			sg_cpu->iowait_boost = 0;
+			sg_cpu->iowait_boost_pending = false;
+			return;
+		}
+
 		if (sg_cpu->iowait_boost_pending)
 			return;
 
@@ -356,8 +366,22 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, unsigned long *util,
 		}
 	}
 
-	boost_util = sg_cpu->iowait_boost;
-	boost_max = sg_cpu->iowait_boost_max;
+	if (sg_cpu->sg_policy && sg_cpu->sg_policy->tunables) {
+		unsigned int pct = READ_ONCE(sg_cpu->sg_policy->tunables->iowait_boost_max);
+
+		if (!pct) {
+			sg_cpu->iowait_boost = 0;
+			return;
+		}
+
+		boost_util = sg_cpu->iowait_boost;
+		boost_max = sg_cpu->iowait_boost_max;
+		if (pct < 100)
+			boost_util = min(boost_util, (boost_max * pct) / 100);
+	} else {
+		boost_util = sg_cpu->iowait_boost;
+		boost_max = sg_cpu->iowait_boost_max;
+	}
 
 	if (*util * boost_max < *max * boost_util) {
 		*util = boost_util;
@@ -408,6 +432,9 @@ static void sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 			pl = mult_frac(pl, TARGET_LOAD, 100);
 		*util = max(*util, pl);
 	}
+
+	if (sg_policy->floor_util)
+		*util = max(*util, sg_policy->floor_util);
 }
 
 static void sugov_update_single(struct update_util_data *hook, u64 time,
@@ -761,11 +788,61 @@ static ssize_t pl_store(struct gov_attr_set *attr_set, const char *buf,
 	return count;
 }
 
+static ssize_t iowait_boost_max_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->iowait_boost_max);
+}
+
+static ssize_t iowait_boost_max_store(struct gov_attr_set *attr_set, const char *buf,
+				      size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+
+	tunables->iowait_boost_max = min(100U, val);
+	return count;
+}
+
+static ssize_t floor_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->floor_freq);
+}
+
+static ssize_t floor_freq_store(struct gov_attr_set *attr_set, const char *buf,
+				size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+	struct sugov_policy *sg_policy;
+	unsigned long flags;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+
+	tunables->floor_freq = val;
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
+		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+		sg_policy->floor_util = val ? freq_to_util(sg_policy, val) : 0;
+		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+	}
+
+	return count;
+}
+
 static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
 static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
 static struct governor_attr hispeed_load = __ATTR_RW(hispeed_load);
 static struct governor_attr hispeed_freq = __ATTR_RW(hispeed_freq);
 static struct governor_attr pl = __ATTR_RW(pl);
+static struct governor_attr iowait_boost_max = __ATTR_RW(iowait_boost_max);
+static struct governor_attr floor_freq = __ATTR_RW(floor_freq);
 
 static struct attribute *sugov_attributes[] = {
 	&up_rate_limit_us.attr,
@@ -773,6 +850,8 @@ static struct attribute *sugov_attributes[] = {
 	&hispeed_load.attr,
 	&hispeed_freq.attr,
 	&pl.attr,
+	&iowait_boost_max.attr,
+	&floor_freq.attr,
 	NULL
 };
 
@@ -900,6 +979,8 @@ static void sugov_tunables_save(struct cpufreq_policy *policy,
 	cached->hispeed_freq = tunables->hispeed_freq;
 	cached->up_rate_limit_us = tunables->up_rate_limit_us;
 	cached->down_rate_limit_us = tunables->down_rate_limit_us;
+	cached->iowait_boost_max = tunables->iowait_boost_max;
+	cached->floor_freq = tunables->floor_freq;
 }
 
 static void sugov_clear_global_tunables(void)
@@ -922,6 +1003,8 @@ static void sugov_tunables_restore(struct cpufreq_policy *policy)
 	tunables->hispeed_freq = cached->hispeed_freq;
 	tunables->up_rate_limit_us = cached->up_rate_limit_us;
 	tunables->down_rate_limit_us = cached->down_rate_limit_us;
+	tunables->iowait_boost_max = cached->iowait_boost_max;
+	tunables->floor_freq = cached->floor_freq;
 	update_min_rate_limit_ns(sg_policy);
 }
 
@@ -973,6 +1056,8 @@ static int sugov_init(struct cpufreq_policy *policy)
 				cpufreq_policy_transition_delay_us(policy);
 	tunables->hispeed_load = DEFAULT_HISPEED_LOAD;
 	tunables->hispeed_freq = 0;
+	tunables->iowait_boost_max = 100;
+	tunables->floor_freq = 0;
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
@@ -1131,6 +1216,132 @@ struct cpufreq_governor *cpufreq_default_governor(void)
 	return &schedutil_gov;
 }
 #endif
+
+static struct sugov_policy *sugov_get_valid_policy(unsigned int cpu)
+{
+	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+	struct sugov_cpu *sg_cpu;
+
+	if (!policy)
+		return NULL;
+
+	if (policy->governor != &schedutil_gov) {
+		cpufreq_cpu_put(policy);
+		return NULL;
+	}
+
+	sg_cpu = &per_cpu(sugov_cpu, cpu);
+	if (!sg_cpu || !sg_cpu->sg_policy || !sg_cpu->sg_policy->tunables) {
+		cpufreq_cpu_put(policy);
+		return NULL;
+	}
+
+	cpufreq_cpu_put(policy);
+	return sg_cpu->sg_policy;
+}
+
+int sugov_set_cluster_rate_limits(unsigned int cpu, unsigned int up_us, unsigned int down_us)
+{
+	struct sugov_policy *sg_policy = sugov_get_valid_policy(cpu);
+	struct sugov_tunables *tunables;
+
+	if (!sg_policy || !sg_policy->tunables)
+		return -ENODEV;
+
+	tunables = sg_policy->tunables;
+	tunables->up_rate_limit_us = up_us;
+	tunables->down_rate_limit_us = down_us;
+	sg_policy->up_rate_delay_ns = (u64)up_us * NSEC_PER_USEC;
+	sg_policy->down_rate_delay_ns = (u64)down_us * NSEC_PER_USEC;
+	update_min_rate_limit_ns(sg_policy);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sugov_set_cluster_rate_limits);
+
+int sugov_set_cluster_rtg_boost(unsigned int cpu, unsigned int freq_hz)
+{
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sugov_set_cluster_rtg_boost);
+
+int sugov_set_cluster_hispeed(unsigned int cpu, unsigned int freq_hz, unsigned int load)
+{
+	struct sugov_policy *sg_policy = sugov_get_valid_policy(cpu);
+	struct sugov_tunables *tunables;
+	unsigned long hs_util;
+	unsigned long flags;
+
+	if (!sg_policy || !sg_policy->tunables)
+		return -ENODEV;
+
+	tunables = sg_policy->tunables;
+	tunables->hispeed_freq = freq_hz;
+	tunables->hispeed_load = min(100U, load);
+
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	hs_util = freq_to_util(sg_policy, freq_hz);
+	hs_util = mult_frac(hs_util, TARGET_LOAD, 100);
+	sg_policy->hispeed_util = hs_util;
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sugov_set_cluster_hispeed);
+
+int sugov_set_cluster_floor(unsigned int cpu, unsigned int freq_hz)
+{
+	struct sugov_policy *sg_policy = sugov_get_valid_policy(cpu);
+	struct sugov_tunables *tunables;
+	unsigned long util;
+	unsigned long flags;
+
+	if (!sg_policy || !sg_policy->tunables)
+		return -ENODEV;
+
+	tunables = sg_policy->tunables;
+	tunables->floor_freq = freq_hz;
+
+	list_for_each_entry(sg_policy, &tunables->attr_set.policy_list, tunables_hook) {
+		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+		util = freq_hz ? freq_to_util(sg_policy, freq_hz) : 0;
+		sg_policy->floor_util = util;
+		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sugov_set_cluster_floor);
+
+int sugov_set_cluster_pl(unsigned int cpu, bool enable)
+{
+	struct sugov_policy *sg_policy = sugov_get_valid_policy(cpu);
+	struct sugov_tunables *tunables;
+
+	if (!sg_policy || !sg_policy->tunables)
+		return -ENODEV;
+
+	tunables = sg_policy->tunables;
+	tunables->pl = enable;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sugov_set_cluster_pl);
+
+int sugov_set_cluster_iowait_boost(unsigned int cpu, unsigned int max_pct)
+{
+	struct sugov_policy *sg_policy = sugov_get_valid_policy(cpu);
+	struct sugov_tunables *tunables;
+
+	if (!sg_policy || !sg_policy->tunables)
+		return -ENODEV;
+
+	tunables = sg_policy->tunables;
+	tunables->iowait_boost_max = min(100U, max_pct);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sugov_set_cluster_iowait_boost);
 
 static int __init sugov_register(void)
 {

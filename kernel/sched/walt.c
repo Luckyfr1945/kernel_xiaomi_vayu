@@ -3341,6 +3341,15 @@ int walt_proc_update_handler(struct ctl_table *table, int write,
 	return ret;
 }
 
+void sched_set_group_updown_migrate(unsigned int up_pct, unsigned int down_pct)
+{
+	sysctl_sched_group_upmigrate_pct = up_pct;
+	sysctl_sched_group_downmigrate_pct = down_pct;
+	sched_group_upmigrate = pct_to_real(sysctl_sched_group_upmigrate_pct);
+	sched_group_downmigrate = pct_to_real(sysctl_sched_group_downmigrate_pct);
+}
+EXPORT_SYMBOL_GPL(sched_set_group_updown_migrate);
+
 static void walt_init_once(void)
 {
 	init_irq_work(&walt_migration_irq_work, walt_irq_work);

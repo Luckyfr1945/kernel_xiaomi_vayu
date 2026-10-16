@@ -29,6 +29,7 @@
 #include "kgsl_trace.h"
 #include "kgsl_gmu_core.h"
 #include "kgsl_trace_power.h"
+#include "adreno.h"
 
 #define KGSL_PWRFLAGS_POWER_ON 0
 #define KGSL_PWRFLAGS_CLK_ON   1
@@ -1161,6 +1162,41 @@ static ssize_t __force_on_store(struct device *dev,
 
 	return count;
 }
+
+void kgsl_set_performance_mode(bool enable)
+{
+	struct kgsl_device *device = kgsl_get_device(KGSL_DEVICE_3D0);
+	struct kgsl_pwrctrl *pwr;
+	struct adreno_device *adreno_dev;
+
+	if (!device)
+		return;
+
+	pwr = &device->pwrctrl;
+	adreno_dev = ADRENO_DEVICE(device);
+
+	mutex_lock(&device->mutex);
+	if (enable) {
+		if (pwr->num_pwrlevels >= 2)
+			pwr->min_pwrlevel = min_t(unsigned int, 1, pwr->num_pwrlevels - 2);
+		pwr->interval_timeout = 2000;
+		__force_on(device, KGSL_PWRFLAGS_AXI_ON, 1);
+		__force_on(device, KGSL_PWRFLAGS_CLK_ON, 1);
+		if (adreno_dev)
+			clear_bit(ADRENO_THROTTLING_CTRL, &adreno_dev->pwrctrl_flag);
+		kgsl_pwrctrl_pwrlevel_change(device, 0);
+	} else {
+		pwr->min_pwrlevel = pwr->num_pwrlevels - 2;
+		pwr->interval_timeout = 80;
+		__force_on(device, KGSL_PWRFLAGS_AXI_ON, 0);
+		__force_on(device, KGSL_PWRFLAGS_CLK_ON, 0);
+		if (adreno_dev)
+			set_bit(ADRENO_THROTTLING_CTRL, &adreno_dev->pwrctrl_flag);
+		kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
+	}
+	mutex_unlock(&device->mutex);
+}
+EXPORT_SYMBOL_GPL(kgsl_set_performance_mode);
 
 static ssize_t kgsl_pwrctrl_force_clk_on_show(struct device *dev,
 					struct device_attribute *attr,
