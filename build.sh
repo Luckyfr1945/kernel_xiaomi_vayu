@@ -7,11 +7,14 @@ builddir="${kernel_dir}/build"
 anykernel="${kernel_dir}/AnyKernel3"
 CLANG_DIR="$HOME/zyc-clang"
 CONFIG_FILE="vayu_defconfig"
+TARGET_DEVICE="vayu"
+KERNEL_NAME="Ki-kernel"
+KERNEL_VERSION="v1.0"
 
 # === ENVIRONMENT EXPORT ===
 export ARCH="arm64"
-export KBUILD_BUILD_USER="t.me"
-export KBUILD_BUILD_HOST="AnymoreProject"
+export KBUILD_BUILD_USER="build-user"
+export KBUILD_BUILD_HOST="build-host 4.14.404R"
 export PATH="$CLANG_DIR/bin:$PATH"
 export CCACHE=$(command -v ccache)
 
@@ -52,6 +55,9 @@ fi
 
 # === FUNCTION: Generate defconfig ===
 make_defconfig() {
+    local_version_date_str="-${KERNEL_NAME}-${KERNEL_VERSION}"
+    sed -i "s/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"${local_version_date_str}\"/" "arch/arm64/configs/${CONFIG_FILE}"
+
     if [ ! -f "$objdir/.config" ] || [ "arch/arm64/configs/$CONFIG_FILE" -nt "$objdir/.config" ]; then
         echo -e "${LGR}Generating defconfig from $CONFIG_FILE...${NC}"
         make -s ARCH=$ARCH O=$objdir $CONFIG_FILE -j$(nproc)
@@ -61,6 +67,10 @@ make_defconfig() {
         fi
     else
         echo -e "${LGR}Using existing defconfig in $objdir/.config${NC}"
+    fi
+
+    if [ -f "$objdir/.config" ]; then
+        sed -i "s/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"${local_version_date_str}\"/" "$objdir/.config"
     fi
 }
 
@@ -138,12 +148,16 @@ show_build_time() {
     echo -e "${LGR}############################################${NC}"
 }
 
-# === DETECT KSU FLAG ===
-detect_ksu_flag() {
+# === DETECT KSU / SUSFS VARIANT ===
+detect_variant() {
     if grep -q "^CONFIG_KSU=y" "$objdir/.config"; then
-        KSU_FLAG="KSU"
+        if grep -q "^CONFIG_KSU_SUSFS=y" "$objdir/.config"; then
+            VARIANT_TAG="KSU+SUSFS"
+        else
+            VARIANT_TAG="KSU"
+        fi
     else
-        KSU_FLAG="NonKSU"
+        VARIANT_TAG="NOKSU"
     fi
 }
 
@@ -160,15 +174,20 @@ pack_anykernel() {
 # === AUTO RENAME ZIP ===
 auto_rename_zip() {
     ZIP_ORI=$(ls "$anykernel"/*.zip | head -n 1)
-    DEVICE="[Vayu]-Anymore"
-    NEWZIP="${DEVICE}-${KSU_FLAG}-$(date +%Y%m%d-%H%M).zip"
+    NEWZIP="${VARIANT_TAG}_Ki-kernel-Universal-${KERNEL_VERSION}_${TARGET_DEVICE}.zip"
+    NEWZIP_SIMPLE="${VARIANT_TAG}_Ki-kernel-${KERNEL_VERSION}_${TARGET_DEVICE}.zip"
 
     mv "$ZIP_ORI" "$anykernel/$NEWZIP"
+    cp -f "$anykernel/$NEWZIP" "$anykernel/$NEWZIP_SIMPLE"
     mkdir -p "$HOME/Unduhan"
-    cp "$anykernel/$NEWZIP" "$HOME/Unduhan/"
+    mkdir -p "$kernel_dir/release"
+    cp -f "$anykernel/$NEWZIP" "$HOME/Unduhan/"
+    cp -f "$anykernel/$NEWZIP" "$kernel_dir/release/"
+    cp -f "$anykernel/$NEWZIP_SIMPLE" "$kernel_dir/release/" 2>/dev/null || true
     echo "============================================="
     echo "ZIP Selesai -> $anykernel/$NEWZIP"
     echo "Disalin ke  -> $HOME/Unduhan/$NEWZIP"
+    echo "Disalin ke  -> $kernel_dir/release/$NEWZIP"
     echo "============================================="
 }
 
@@ -177,7 +196,7 @@ make_defconfig
 compile
 completion
 show_build_time
-detect_ksu_flag
+detect_variant
 pack_anykernel
 auto_rename_zip
 

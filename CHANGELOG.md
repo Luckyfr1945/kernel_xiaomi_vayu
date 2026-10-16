@@ -60,7 +60,7 @@ Porting menyeluruh seluruh 5 paket fitur performa, pengisian daya, keamanan root
   - **Spoofing Uname & Cmdline:** Menyembunyikan parameter boot loader dan informasi kernel yang dimodifikasi.
   - **Symbol Hiding di kallsyms:** Menyembunyikan simbol `ksu_*` dan `susfs_*` dari `/proc/kallsyms`.
 - **Status Kompilasi:**
-  - Terverifikasi lolos kompilasi bersih 100% dan menghasilkan paket installer flashable `[Vayu]-Anymore-KSU-*.zip`.
+  - Terverifikasi lolos kompilasi bersih 100% dan menghasilkan paket installer flashable `KSU+SUSFS_Ki-kernel-Universal-v1.0_vayu.zip`.
 
 ---
 
