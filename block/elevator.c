@@ -235,11 +235,20 @@ int elevator_init(struct request_queue *q, char *name)
 		 * to "none".
 		 */
 		if (q->mq_ops) {
+#if defined(CONFIG_MQ_IOSCHED_ADIOS)
+			e = elevator_get(q, "adios", false);
+#elif defined(CONFIG_MQ_IOSCHED_KYBER)
+			e = elevator_get(q, "kyber", false);
+#elif defined(CONFIG_IOSCHED_BFQ)
+			e = elevator_get(q, "bfq", false);
+#else
 			if (q->nr_hw_queues == 1)
 				e = elevator_get(q, "mq-deadline", false);
+#endif
 			if (!e)
 				return 0;
 		} else
+
 			e = elevator_get(q, CONFIG_DEFAULT_IOSCHED, false);
 
 		if (!e) {

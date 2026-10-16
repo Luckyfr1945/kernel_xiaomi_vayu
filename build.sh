@@ -4,19 +4,15 @@
 kernel_dir="${PWD}"
 objdir="${kernel_dir}/out"
 builddir="${kernel_dir}/build"
-anykernel="/root/AnyKernel3"
-clang_repo="https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r547379.git"
-CLANG_DIR="/root/clang"
-GCC64_DIR="/root/gcc64/aarch64--glibc--stable-2026.08-1"
-GCC32_DIR="/root/gcc32"
-TC_DIR="/root"
+anykernel="${kernel_dir}/AnyKernel3"
+CLANG_DIR="$HOME/zyc-clang"
 CONFIG_FILE="vayu_defconfig"
 
 # === ENVIRONMENT EXPORT ===
 export ARCH="arm64"
 export KBUILD_BUILD_USER="t.me"
 export KBUILD_BUILD_HOST="AnymoreProject"
-export PATH="$CLANG_DIR/bin:$GCC64_DIR/bin:$GCC32_DIR/bin:$PATH"
+export PATH="$CLANG_DIR/bin:$PATH"
 export CCACHE=$(command -v ccache)
 
 # === COLOR CODES ===
@@ -31,16 +27,15 @@ BUILD_END=0
 
 # === TOOLCHAIN CHECK ===
 if ! [ -d "$CLANG_DIR" ]; then
-    echo -e "${LGR}Toolchain not found! Cloning to $CLANG_DIR...${NC}"
-    if ! git clone -q --depth=1 --single-branch "$clang_repo" -b 15.0 "$CLANG_DIR"; then
-        echo -e "${LRD}Cloning failed! Aborting...${NC}"
-        exit 1
-    fi
+    echo -e "${LRD}Toolchain not found in $CLANG_DIR!${NC}"
+    exit 1
 fi
 
 # === CLEAN BUILD ===
-echo -e "${LGR}Cleaning previous build...${NC}"
-rm -rf "$objdir"
+if [ "${1:-}" = "clean" ]; then
+    echo -e "${LGR}Cleaning previous build...${NC}"
+    rm -rf "$objdir"
+fi
 mkdir -p "$objdir"
 
 # === REGENERATE DEFCONFIG IF NEEDED ===
@@ -57,13 +52,18 @@ fi
 
 # === FUNCTION: Generate defconfig ===
 make_defconfig() {
-    echo -e "${LGR}Generating defconfig...${NC}"
-    make -s ARCH=$ARCH O=$objdir $CONFIG_FILE -j$(nproc)
-    if [ $? -ne 0 ]; then
-        echo -e "${LRD}Failed to generate defconfig${NC}"
-        exit 1
+    if [ ! -f "$objdir/.config" ] || [ "arch/arm64/configs/$CONFIG_FILE" -nt "$objdir/.config" ]; then
+        echo -e "${LGR}Generating defconfig from $CONFIG_FILE...${NC}"
+        make -s ARCH=$ARCH O=$objdir $CONFIG_FILE -j$(nproc)
+        if [ $? -ne 0 ]; then
+            echo -e "${LRD}Failed to generate defconfig${NC}"
+            exit 1
+        fi
+    else
+        echo -e "${LGR}Using existing defconfig in $objdir/.config${NC}"
     fi
 }
+
 
 # === FUNCTION: Compile kernel ===
 compile() {
@@ -164,7 +164,12 @@ auto_rename_zip() {
     NEWZIP="${DEVICE}-${KSU_FLAG}-$(date +%Y%m%d-%H%M).zip"
 
     mv "$ZIP_ORI" "$anykernel/$NEWZIP"
-    echo "Renamed ZIP -> $NEWZIP"
+    mkdir -p "$HOME/Unduhan"
+    cp "$anykernel/$NEWZIP" "$HOME/Unduhan/"
+    echo "============================================="
+    echo "ZIP Selesai -> $anykernel/$NEWZIP"
+    echo "Disalin ke  -> $HOME/Unduhan/$NEWZIP"
+    echo "============================================="
 }
 
 # === BUILD EXECUTION ===

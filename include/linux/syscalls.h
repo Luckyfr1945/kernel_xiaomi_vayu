@@ -369,7 +369,12 @@ asmlinkage long sys_waitid(int which, pid_t pid,
 			   int options, struct rusage __user *ru);
 asmlinkage long sys_waitpid(pid_t pid, int __user *stat_addr, int options);
 asmlinkage long sys_set_tid_address(int __user *tidptr);
+struct futex_waitv;
+asmlinkage long sys_futex_waitv(struct futex_waitv __user *waiters,
+				unsigned int nr_futexes, unsigned int flags,
+				struct __kernel_timespec __user *timeout, clockid_t clockid);
 asmlinkage long sys_futex(u32 __user *uaddr, int op, u32 val,
+
 			struct timespec __user *utime, u32 __user *uaddr2,
 			u32 val3);
 

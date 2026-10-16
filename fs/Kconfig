@@ -320,4 +320,13 @@ config FILE_TABLE_DEBUG
 	help
 	  This option enables debug of the open files using a global filetable
 
+config DYNAMIC_FSYNC
+	bool "Dynamic Fsync"
+	default y
+	help
+	  Dynamic Fsync allows disabling fsync while the screen is on
+	  for superior storage I/O performance and low latency.
+	  When screen goes off, a full sync is automatically performed.
+
 endmenu
+
