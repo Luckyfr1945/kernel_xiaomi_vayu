@@ -1,0 +1,408 @@
+#!/system/bin/sh
+# Ki-Settings SOD / crash logger (opt-in, off by default).
+# Streams the kernel log and a status line to /data/adb/ki_crashlog, so the
+# last lines before a freeze, screen of death or silent reboot survive a
+# forced restart (a long power-key press also wipes pstore/ramoops).
+#
+#   ki-crashlog on      enable now and on every boot
+#   ki-crashlog off     stop and disable
+#   ki-crashlog status  ENABLED / RUNNING / SAVED / LAST
+#   ki-crashlog export  copy the logs to /sdcard/Download
+#
+# After a forced restart, the previous boot's logs are in
+# /data/adb/ki_crashlog/prev_<time>/ (with pstore + boot reason).
+
+DIR=/data/adb/ki_crashlog
+FLAG=$DIR/enabled
+SELF=/data/adb/modules/ki_optimizer/bin/ki-crashlog
+# Service hook of the standalone scripts/ki_crashlog.sh; it would start a
+# second logger on the same directory.
+LEGACY_SERVICE=/data/adb/service.d/ki_crashlog.sh
+MAX_LOG_BYTES=8388608	# rotate log files at 8 MiB (keeps one .1 backup)
+STATUS_SEC=30		# shell sleep stops during suspend, so no extra wakeups
+WAKELOCK_EVERY=4	# snapshot active wakelocks after ~1m stuck, then every 2m
+DIAG_COOLDOWN=180	# minimum seconds between automatic anomaly snapshots
+CRTC=/sys/devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/sde-crtc-0
+
+file_size() {
+	[ -f "$1" ] && stat -c %s "$1" 2>/dev/null || echo 0
+}
+
+escape_cgroup() {
+	for cg in /sys/fs/cgroup/cgroup.procs /sys/fs/cgroup/freezer/cgroup.procs \
+		/dev/freezer/cgroup.procs /dev/cpuctl/cgroup.procs \
+		/dev/cpuset/cgroup.procs /acct/cgroup.procs; do
+		[ -w "$cg" ] && echo $$ > "$cg" 2>/dev/null
+	done
+}
+
+pick_kmsg_mode() {
+	dmesg -W >/dev/null 2>&1 &
+	p=$!
+	sleep 0.2
+	if kill -0 "$p" 2>/dev/null; then
+		kill "$p" 2>/dev/null
+		wait "$p" 2>/dev/null
+		echo dmesg_W
+		return 0
+	fi
+	wait "$p" 2>/dev/null
+
+	dmesg -w >/dev/null 2>&1 &
+	p=$!
+	sleep 0.2
+	if kill -0 "$p" 2>/dev/null; then
+		kill "$p" 2>/dev/null
+		wait "$p" 2>/dev/null
+		echo dmesg_w
+		return 0
+	fi
+	wait "$p" 2>/dev/null
+
+	echo dev_kmsg
+}
+
+start_kmsg() {
+	mode=$1
+	out=$2
+	initial=$3
+	case "$mode" in
+	dmesg_W)
+		[ "$initial" = "1" ] && dmesg > "$out" 2>/dev/null
+		dmesg -W >> "$out" 2>/dev/null &
+		;;
+	dmesg_w)
+		dmesg -w >> "$out" 2>/dev/null &
+		;;
+	*)
+		cat /dev/kmsg >> "$out" 2>/dev/null &
+		;;
+	esac
+	dmesg_pid=$!
+	echo -1000 > "/proc/$dmesg_pid/oom_score_adj" 2>/dev/null
+}
+
+write_info() {
+	{
+		echo "date=$(date '+%Y-%m-%d %H:%M:%S %z')"
+		echo "uname=$(uname -a)"
+		echo "device=$(getprop ro.product.device)"
+		echo "android=$(getprop ro.build.version.release)"
+		echo "build=$(getprop ro.build.display.id)"
+		echo "fingerprint=$(getprop ro.build.fingerprint)"
+		echo "kmsg_mode=${KMSG_MODE:-unknown}"
+		echo "cmdline=$(cat /proc/cmdline 2>/dev/null)"
+		for p in /sys/kernel/ki_profile/profile /sys/kernel/ki_profile/screen_state \
+			/sys/kernel/ki_profile/wifi_ll /sys/kernel/ki_profile/thermal_throttle \
+			/sys/class/kgsl/kgsl-3d0/max_gpuclk /sys/class/kgsl/kgsl-3d0/num_pwrlevels \
+			/proc/sys/net/ipv4/tcp_congestion_control \
+			/sys/kernel/wakelock_blocker/wakelock_blocker \
+			/sys/devices/virtual/misc/boeffla_wakelock_blocker/wakelock_blocker; do
+			[ -r "$p" ] && echo "${p##*/}=$(cat "$p" 2>/dev/null)"
+		done
+	} > "$DIR/info.txt"
+}
+
+rotate_log() {
+	[ "$(file_size "$1")" -gt "$MAX_LOG_BYTES" ] && mv -f "$1" "$1.1"
+}
+
+dump_diag() {
+	reason=$1
+	{
+		echo "=== $(date '+%m-%d %H:%M:%S') reason=$reason up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null) screen=$(cat /sys/kernel/ki_profile/screen_state 2>/dev/null) profile=$(cat /sys/kernel/ki_profile/profile 2>/dev/null) ==="
+		echo "[gpu]"
+		for p in gpuclk gpu_busy_percentage thermal_pwrlevel min_clock_mhz max_clock_mhz; do
+			[ -r "/sys/class/kgsl/kgsl-3d0/$p" ] && echo "  $p=$(cat "/sys/class/kgsl/kgsl-3d0/$p" 2>/dev/null)"
+		done
+		echo "[thermal >=45C]"
+		for z in /sys/class/thermal/thermal_zone*; do
+			[ -r "$z/temp" ] || continue
+			t=$(cat "$z/temp" 2>/dev/null)
+			case "$t" in ''|*[!0-9-]*) continue ;; esac
+			[ "$t" -ge 45000 ] && echo "  $(cat "$z/type" 2>/dev/null)=$t"
+		done
+		echo "[mem & psi]"
+		head -n 12 /proc/meminfo 2>/dev/null
+		[ -r /sys/block/zram0/mm_stat ] && echo "zram0=$(cat /sys/block/zram0/mm_stat 2>/dev/null)"
+		for p in cpu memory io; do
+			[ -r "/proc/pressure/$p" ] && echo "psi_$p: $(tr '\n' ' ' < "/proc/pressure/$p" 2>/dev/null)"
+		done
+		echo "[tasks D/Z & top cpu]"
+		ps -Ao pid,ppid,uid,stat,pcpu,rss,wchan:24,args 2>/dev/null | awk 'NR==1 || $4 ~ /[DZ]/ || NR<=14'
+		for b in /sys/kernel/debug/binder/failed_transaction_log /d/binder/failed_transaction_log; do
+			if [ -r "$b" ]; then
+				echo "[binder failed_transaction_log]"
+				tail -n 20 "$b" 2>/dev/null
+				break
+			fi
+		done
+		echo "[dmesg faults]"
+		dmesg 2>/dev/null | grep -iE "BUG:|Oops|Call trace|Kernel panic|kgsl.*(fault|hang|timeout)|gpu.*hang|watchdog|Out of memory|blocked for more than|avc: denied|fts_.*fail|dsi.*error" | tail -n 40
+		echo "[recent crash/dropbox/tombstones]"
+		ls -lt /data/tombstones /data/system/dropbox 2>/dev/null | head -n 20
+		if command -v timeout >/dev/null 2>&1; then
+			echo "[logcat crash]"
+			timeout 3 logcat -b crash -d -v threadtime 2>/dev/null | tail -n 100
+			echo "[logcat events: screen/power/am]"
+			timeout 3 logcat -b events -d -v threadtime 2>/dev/null | grep -E "screen_toggled|power_sleep_requested|am_crash|am_anr|am_wtf|watchdog|sysui_" | tail -n 80
+			echo "[logcat system errors]"
+			timeout 3 logcat -b system -d -v threadtime "*:E" 2>/dev/null | tail -n 60
+		fi
+	} >> "$DIR/diag.log"
+	rotate_log "$DIR/diag.log"
+}
+
+dump_wakelocks() {
+	reason=$1
+	{
+		echo "=== $(date '+%m-%d %H:%M:%S') reason=$reason up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null) screen=$(cat /sys/kernel/ki_profile/screen_state 2>/dev/null) usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null) susp_ok=$(cat /sys/power/suspend_stats/success 2>/dev/null) susp_fail=$(cat /sys/power/suspend_stats/fail 2>/dev/null) fail_dev=$(cat /sys/power/suspend_stats/last_failed_dev 2>/dev/null) ==="
+		echo "sys_wake_lock=$(cat /sys/power/wake_lock 2>/dev/null)"
+		ws=""
+		for p in /sys/kernel/debug/wakeup_sources /d/wakeup_sources; do
+			[ -r "$p" ] && { ws=$p; break; }
+		done
+		if [ -n "$ws" ]; then
+			awk '
+			NR > 1 && NF >= 10 {
+				name = $1
+				for (i = 2; i <= NF - 9; i++) name = name " " $i
+				as = $(NF - 4) + 0
+				tt = $(NF - 3) + 0
+				ps = $NF + 0
+				if (as > 0)
+					act[++na] = sprintf("  %s  active_since=%d  total=%d  prevent_suspend=%d", name, as, tt, ps)
+				if (tt > 0) {
+					if (nt < 10) {
+						nt++
+						top_t[nt] = tt
+						top_s[nt] = sprintf("  %d  %s  active_since=%d  prevent_suspend=%d", tt, name, as, ps)
+						pos = nt
+					} else if (tt > top_t[10]) {
+						top_t[10] = tt
+						top_s[10] = sprintf("  %d  %s  active_since=%d  prevent_suspend=%d", tt, name, as, ps)
+						pos = 10
+					} else {
+						pos = 0
+					}
+					for (j = pos; j > 1 && top_t[j] > top_t[j - 1]; j--) {
+						t = top_t[j]; top_t[j] = top_t[j - 1]; top_t[j - 1] = t
+						s = top_s[j]; top_s[j] = top_s[j - 1]; top_s[j - 1] = s
+					}
+				}
+			}
+			END {
+				print "[active wakeup_sources]"
+				if (na == 0) print "  (none)"
+				else for (i = 1; i <= na; i++) print act[i]
+				print "[top10 wakeup_sources by total_time]"
+				for (i = 1; i <= nt; i++) print top_s[i]
+			}' "$ws" 2>/dev/null
+		fi
+		echo "[rpmh_master_stats]"
+		cat /sys/power/rpmh_stats/master_stats 2>/dev/null || cat /d/rpmh_stats/master_stats 2>/dev/null
+		if command -v timeout >/dev/null 2>&1; then
+			echo "[dumpsys power]"
+			timeout 3 dumpsys power 2>/dev/null | awk '/Wake Locks: size=|Suspend Blockers: size=/{p=1} p{print; if(/^[[:space:]]*$/){p=0}}' | head -n 60
+			echo "[dumpsys suspend_control_internal]"
+			timeout 3 dumpsys suspend_control_internal 2>/dev/null | awk '/Active|Total|Suspend|Last|Name|WakeLock/ || /Yes/' | head -n 40
+		fi
+	} >> "$DIR/wakelocks.log"
+	rotate_log "$DIR/wakelocks.log"
+}
+
+archive_previous_boot() {
+	now_id=$(cat /proc/sys/kernel/random/boot_id)
+	prev_id=$(cat $DIR/boot_id 2>/dev/null)
+	echo "$now_id" > $DIR/boot_id
+	[ -z "$prev_id" ] || [ "$prev_id" = "$now_id" ] && return 0
+
+	dst=$DIR/prev_$(date +%Y%m%d_%H%M%S)
+	mkdir -p $dst
+	mv $DIR/kmsg.log* $DIR/status.log* $DIR/wakelocks.log* $DIR/diag.log* $DIR/info.txt $dst/ 2>/dev/null
+	cp /sys/fs/pstore/* $dst/ 2>/dev/null
+	[ -r /proc/last_kmsg ] && cp /proc/last_kmsg $dst/last_kmsg 2>/dev/null
+	{
+		echo "uname=$(uname -a)"
+		echo "sys.boot.reason=$(getprop sys.boot.reason)"
+		echo "persist.sys.boot.reason=$(getprop persist.sys.boot.reason)"
+		echo "ro.boot.bootreason=$(getprop ro.boot.bootreason)"
+		dmesg | grep -iE "power-(on|off) reason|pmic|pon|reset|panic|oops|watchdog|bark|bite|kgsl|hung_task"
+		echo "[newest tombstones/dropbox]"
+		ls -lt /sys/fs/pstore /data/tombstones /data/system/dropbox 2>/dev/null | head -n 25
+	} > $dst/boot_reason.txt
+	# keep the 5 newest archives
+	ls -dt $DIR/prev_* | tail -n +6 | xargs rm -rf 2>/dev/null
+}
+
+status_line() {
+	echo "$(date '+%m-%d %H:%M:%S') up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)" \
+		"screen=$(cat /sys/kernel/ki_profile/screen_state 2>/dev/null)" \
+		"susp_ok=$(cat /sys/power/suspend_stats/success 2>/dev/null)" \
+		"susp_fail=$(cat /sys/power/suspend_stats/fail 2>/dev/null)" \
+		"fail_dev=$(cat /sys/power/suspend_stats/last_failed_dev 2>/dev/null)" \
+		"batt=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)" \
+		"vbat=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)" \
+		"cur=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)" \
+		"usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null)" \
+		"f0=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null)" \
+		"f4=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null)" \
+		"f7=$(cat /sys/devices/system/cpu/cpufreq/policy7/scaling_cur_freq 2>/dev/null)" \
+		"gpu=$(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null)" \
+		"gbusy=$(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null | tr -d ' %')" \
+		"load=$(cut -d' ' -f1,4 /proc/loadavg 2>/dev/null | tr ' ' '/')" \
+		"memfree=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null)" \
+		"swapfree=$(awk '/SwapFree/{print $2}' /proc/meminfo 2>/dev/null)" \
+		"$(cat $CRTC/measured_fps 2>/dev/null)"
+}
+
+prepare_dir() {
+	[ -L $DIR ] && rm -f $DIR
+	mkdir -p $DIR
+	chown root:root $DIR
+	chmod 700 $DIR
+}
+
+run_logger() {
+	prepare_dir
+	archive_previous_boot
+	echo $$ > $DIR/pid
+	echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
+	# Move out of the invoking app cgroup so WebUI teardown cannot freeze the logger.
+	escape_cgroup
+	KMSG_MODE=$(pick_kmsg_mode)
+	write_info
+	start_kmsg "$KMSG_MODE" "$DIR/kmsg.log" 1
+	prev_susp_ok=$(cat /sys/power/suspend_stats/success 2>/dev/null)
+	stuck_ticks=0
+	last_diag=0
+	last_fault=""
+	while true; do
+		if ! kill -0 "$dmesg_pid" 2>/dev/null; then
+			start_kmsg "$KMSG_MODE" "$DIR/kmsg.log" 0
+		fi
+		status_line >> $DIR/status.log
+		rotate_log "$DIR/status.log"
+		scr=$(cat /sys/kernel/ki_profile/screen_state 2>/dev/null)
+		usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
+		sok=$(cat /sys/power/suspend_stats/success 2>/dev/null)
+		if [ "$scr" = "0" ] && [ "$usb" = "0" ] && [ "$sok" = "$prev_susp_ok" ]; then
+			stuck_ticks=$((stuck_ticks + 1))
+			if [ "$stuck_ticks" -eq 2 ] || { [ "$stuck_ticks" -gt 2 ] && [ $(((stuck_ticks - 2) % WAKELOCK_EVERY)) -eq 0 ]; }; then
+				dump_wakelocks "stuck"
+			fi
+		else
+			stuck_ticks=0
+		fi
+		prev_susp_ok=$sok
+		up_s=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+		case "$up_s" in ''|*[!0-9]*) up_s=0 ;; esac
+		if [ $((up_s - last_diag)) -ge "$DIAG_COOLDOWN" ]; then
+			anom=""
+			load1=$(cut -d. -f1 /proc/loadavg 2>/dev/null)
+			case "$load1" in ''|*[!0-9]*) load1=0 ;; esac
+			[ "$load1" -ge 12 ] && anom="load=$load1"
+			if [ -z "$anom" ]; then
+				mavail=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null)
+				case "$mavail" in ''|*[!0-9]*) mavail=999999 ;; esac
+				[ "$mavail" -lt 250000 ] && anom="lowmem=$mavail"
+			fi
+			if [ -z "$anom" ]; then
+				fault=$(dmesg 2>/dev/null | tail -n 60 | grep -iE "BUG:|Oops|Call trace|Kernel panic|kgsl.*(fault|hang|timeout)|watchdog|Out of memory|blocked for more than" | tail -n 1)
+				if [ -n "$fault" ] && [ "$fault" != "$last_fault" ]; then
+					last_fault=$fault
+					anom="kfault"
+				fi
+			fi
+			if [ -n "$anom" ]; then
+				last_diag=$up_s
+				dump_diag "$anom"
+			fi
+		fi
+		if [ "$(file_size "$DIR/kmsg.log")" -gt "$MAX_LOG_BYTES" ]; then
+			kill $dmesg_pid 2>/dev/null
+			wait $dmesg_pid 2>/dev/null
+			mv -f $DIR/kmsg.log $DIR/kmsg.log.1
+			start_kmsg "$KMSG_MODE" "$DIR/kmsg.log" 0
+		fi
+		# page cache is lost on a hard reset; flush what we have
+		sync
+		sleep $STATUS_SEC
+	done
+}
+
+# Prints the logger pid if it is running (pid file alone may be stale).
+logger_pid() {
+	pid=$(cat $DIR/pid 2>/dev/null)
+	[ -n "$pid" ] && tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null |
+		grep -q "ki[-_]crashlog" && echo "$pid"
+}
+
+stop_logger() {
+	pid=$(logger_pid)
+	if [ -n "$pid" ]; then
+		pkill -P "$pid" 2>/dev/null
+		kill "$pid" 2>/dev/null
+		# let it exit before a new logger takes over the files
+		for i in 1 2 3 4 5 6 7 8 9 10; do
+			[ -d /proc/$pid ] || break
+			sleep 0.2
+		done
+	fi
+	rm -f $DIR/pid
+}
+
+start_logger() {
+	stop_logger
+	rm -f $LEGACY_SERVICE
+	prepare_dir
+	setsid sh $SELF run </dev/null >/dev/null 2>&1 &
+	# wait for the logger to record its pid so status is accurate
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		[ -n "$(logger_pid)" ] && return 0
+		sleep 0.2
+	done
+	return 1
+}
+
+case "$1" in
+on)
+	prepare_dir
+	touch $FLAG
+	start_logger && echo "ki-crashlog: logging to $DIR"
+	;;
+off)
+	rm -f $FLAG
+	stop_logger
+	rm -f $DIR/kmsg.log* $DIR/status.log* $DIR/wakelocks.log* $DIR/diag.log* $DIR/info.txt $DIR/boot_id
+	echo "ki-crashlog: stopped"
+	;;
+start)
+	# boot resume, only when enabled
+	[ -f $FLAG ] && start_logger
+	;;
+run)
+	run_logger
+	;;
+status)
+	echo "ENABLED=$([ -f $FLAG ] && echo 1 || echo 0)"
+	echo "RUNNING=$([ -n "$(logger_pid)" ] && echo 1 || echo 0)"
+	echo "SAVED=$(ls -d $DIR/prev_* 2>/dev/null | wc -l)"
+	last=$(ls -dt $DIR/prev_* 2>/dev/null | head -n 1)
+	echo "LAST=${last##*/prev_}"
+	;;
+export)
+	[ -d $DIR ] || { echo "ki-crashlog: no logs yet" >&2; exit 1; }
+	[ ! -s "$DIR/info.txt" ] && write_info
+	dump_wakelocks "export"
+	dump_diag "export"
+	mkdir -p /sdcard/Download
+	out=/sdcard/Download/ki_crashlog_$(date +%Y%m%d_%H%M%S).tar.gz
+	tar -czf $out -C /data/adb ki_crashlog || exit 1
+	echo "$out"
+	;;
+*)
+	echo "usage: ki-crashlog on|off|status|export"
+	exit 1
+	;;
+esac

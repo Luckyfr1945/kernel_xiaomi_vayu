@@ -9,12 +9,12 @@ CLANG_DIR="$HOME/zyc-clang"
 CONFIG_FILE="vayu_defconfig"
 TARGET_DEVICE="vayu"
 KERNEL_NAME="Ki-kernel"
-KERNEL_VERSION="v1.0"
+KERNEL_VERSION="v1.7"
 
 # === ENVIRONMENT EXPORT ===
 export ARCH="arm64"
 export KBUILD_BUILD_USER="build-user"
-export KBUILD_BUILD_HOST="build-host 4.19.404R"
+export KBUILD_BUILD_HOST="build-host"
 export PATH="$CLANG_DIR/bin:$PATH"
 export CCACHE=$(command -v ccache)
 

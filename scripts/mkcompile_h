@@ -79,9 +79,11 @@ UTS_TRUNCATE="cut -b -$UTS_LEN"
   echo \#define LINUX_COMPILE_HOST \"`echo $LINUX_COMPILE_HOST | $UTS_TRUNCATE`\"
 
   CC_VERSION=$($CC -v 2>&1 | grep ' version ' | sed 's/[[:space:]]*$//')
-  LD_VERSION=$($LD -v | head -n1 | sed 's/(compatible with [^)]*)//' \
-		      | sed 's/[[:space:]]*$//')
-  printf '#define LINUX_COMPILER "%s"\n' "$CC_VERSION, $LD_VERSION"
+  # Strip vendor prefix before clang and nested (...) so Android/MIUI
+  # Settings DeviceInfoUtils regex parses /proc/version cleanly.
+  CC_VER_CLEAN=$(printf '%s' "$CC_VERSION" | sed -E 's/^[^[:space:]]+[[:space:]]+(clang)/\1/; s/[[:space:]]*\([^)]*\)//g; s/[[:space:]]*$//')
+  LD_VERSION=$($LD -v | head -n1 | sed -E 's/[[:space:]]*\([^)]*\)//g; s/[[:space:]]*$//')
+  printf '#define LINUX_COMPILER "%s"\n' "$CC_VER_CLEAN, $LD_VERSION"
 ) > .tmpcompile
 
 # Only replace the real compile.h if the new one is different,

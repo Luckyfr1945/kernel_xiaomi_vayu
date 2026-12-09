@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport"
+    content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <title>Ki-Kernel Settings</title>
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="icon" type="image/png" sizes="512x512" href="icon-512.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+  <!-- Incompatible Kernel Modal -->
+  <div id="unsupported-modal" class="modal-overlay hidden" role="alertdialog" aria-modal="true"
+    aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-icon-alert" aria-hidden="true">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="12" y1="8" x2="12" y2="12"></line>
+          <line x1="12" y1="16" x2="12.01" y2="16"></line>
+        </svg>
+      </div>
+      <h2 id="modal-title">Unsupported Kernel</h2>
+      <div class="modal-kernel-badge" id="modal-kernel-ver">Unknown Kernel</div>
+      <p class="modal-desc">
+        This module requires <strong>Ki-Kernel</strong>. Features are disabled to prevent system instability.
+      </p>
+    </div>
+  </div>
+
+  <main class="app-shell">
+    <!-- Header -->
+    <header class="page-header">
+      <div class="brand-row">
+        <img src="icon.svg" alt="Ki Logo" class="brand-logo">
+        <div class="brand-meta">
+          <div class="brand-title-line">
+            <h1>Ki-Kernel</h1>
+          </div>
+          <p class="brand-device" id="device-model">POCO X3 Pro (vayu)</p>
+        </div>
+      </div>
+    </header>
+
+    <nav class="page-tabs" role="tablist" aria-label="Main navigation">
+      <button type="button" id="tab-settings" role="tab" aria-selected="true" aria-controls="settings-panel">Settings</button>
+      <button type="button" id="tab-about" role="tab" aria-selected="false" aria-controls="about-panel" tabindex="-1">About</button>
+    </nav>
+
+    <div id="settings-panel" role="tabpanel" aria-labelledby="tab-settings">
+    <!-- Telemetry Dashboard Banner -->
+    <section class="device-summary" aria-label="Device status telemetry">
+      <div class="telemetry-banner">
+        <div class="telemetry-col">
+          <span class="telemetry-label">PROFILE</span>
+          <strong class="telemetry-val profile-val" id="cur-profile">BALANCED</strong>
+        </div>
+        <div class="telemetry-divider"></div>
+        <div class="telemetry-col">
+          <span class="telemetry-label">BATTERY</span>
+          <strong class="telemetry-val" id="cur-battery">--%</strong>
+        </div>
+        <div class="telemetry-divider"></div>
+        <div class="telemetry-col">
+          <span class="telemetry-label">TEMPERATURE</span>
+          <strong class="telemetry-val" id="cur-temp">--°C</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- Power Profiles -->
+    <section class="settings-section" aria-labelledby="profile-heading">
+      <div class="section-title-wrap">
+        <h2 class="section-title" id="profile-heading">Power Profile</h2>
+        <span class="section-hint">Applies immediately</span>
+      </div>
+
+      <div class="profile-grid" role="group" aria-label="Choose power profile">
+        <button type="button" class="profile-card bat" id="card-prof-0" data-profile="0" aria-pressed="false">
+          <div class="profile-card-header">
+            <div class="profile-radio-circle"></div>
+          </div>
+          <div class="profile-card-body">
+            <span class="profile-name">Battery</span>
+            <span class="profile-desc">Lower power use</span>
+          </div>
+        </button>
+
+        <button type="button" class="profile-card bal active" id="card-prof-1" data-profile="1" aria-pressed="true">
+          <div class="profile-card-header">
+            <div class="profile-radio-circle"></div>
+          </div>
+          <div class="profile-card-body">
+            <span class="profile-name">Balanced</span>
+            <span class="profile-desc">Daily use</span>
+          </div>
+        </button>
+
+        <button type="button" class="profile-card perf" id="card-prof-2" data-profile="2" aria-pressed="false">
+          <div class="profile-card-header">
+            <div class="profile-radio-circle"></div>
+          </div>
+          <div class="profile-card-body">
+            <span class="profile-name">Turbo</span>
+            <span class="profile-desc">Higher limits</span>
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <!-- Memory Subsystem -->
+    <section class="settings-section" aria-labelledby="memory-heading">
+      <h2 class="section-title" id="memory-heading">Memory</h2>
+      <div class="settings-card">
+        <!-- MGLRU -->
+        <div class="setting-row setting-row-stack" id="row-mglru">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Multi-Gen LRU (MGLRU)</h3>
+              <span class="setting-badge status-detail" id="badge-mglru">Checking...</span>
+            </div>
+            <p>Controls how memory pages are reclaimed.</p>
+          </div>
+          <div class="mglru-segmented" id="mglru-group">
+            <button type="button" class="mglru-btn" data-mode="0" id="btn-mglru-0">Off</button>
+            <button type="button" class="mglru-btn" data-mode="1" id="btn-mglru-1">Standard</button>
+            <button type="button" class="mglru-btn" data-mode="7" id="btn-mglru-7">Aggressive</button>
+          </div>
+        </div>
+
+        <!-- Swappiness -->
+        <div class="setting-row" id="row-swappiness">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>zRAM Swappiness</h3>
+              <span class="setting-badge is-neutral" id="badge-swappiness">Default</span>
+            </div>
+            <p>Uses the value set by your ROM.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Power & Charging -->
+    <section class="settings-section" aria-labelledby="power-heading">
+      <h2 class="section-title" id="power-heading">Power & Charging</h2>
+      <div class="settings-card">
+        <!-- Bypass Charging -->
+        <div class="setting-row" id="row-bypass">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Bypass Charging</h3>
+              <span class="setting-badge status-detail" id="badge-bypass">Checking...</span>
+            </div>
+            <p>Pauses battery charging while plugged in.</p>
+          </div>
+          <label class="switch" aria-label="Toggle bypass charging">
+            <input type="checkbox" id="toggle-bypass">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <div class="setting-row" id="row-charge-limit">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Limit Charging to 80%</h3>
+            </div>
+            <p>Uses bypass at 80%, resumes charging at 75%. Applies immediately.</p>
+            <p id="charge-limit-status" role="status" aria-live="polite">Checking...</p>
+          </div>
+          <label class="switch" aria-label="Limit charging to 80 percent">
+            <input type="checkbox" id="toggle-charge-limit" disabled>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <!-- Fast Charge -->
+        <div class="setting-row" id="row-fastcharge">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Screen-On Fast Charge</h3>
+              <span class="setting-badge status-detail" id="badge-fastcharge">Checking...</span>
+            </div>
+            <p>Allows fast charging while the screen is on.</p>
+          </div>
+          <label class="switch" aria-label="Toggle screen-on fast charge">
+            <input type="checkbox" id="toggle-fastcharge">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <!-- Screen-Off Power Saving -->
+        <div class="setting-row" id="row-screenoff">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Screen-Off Power Saving</h3>
+              <span class="setting-badge status-detail" id="badge-screenoff">Checking...</span>
+            </div>
+            <p>Lowers CPU limits while the screen is off.</p>
+          </div>
+          <label class="switch" aria-label="Toggle screen-off power saving">
+            <input type="checkbox" id="toggle-screenoff">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <!-- Wakelock Blocker -->
+        <div class="setting-row" id="row-wakelock">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Wakelock Blocker</h3>
+              <span class="setting-badge status-detail" id="badge-wakelock">Checking...</span>
+            </div>
+            <p>Blocks selected kernel wakelocks.</p>
+          </div>
+          <label class="switch" aria-label="Toggle wakelock blocker">
+            <input type="checkbox" id="toggle-wakelock">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- Storage & System -->
+    <section class="settings-section" aria-labelledby="system-heading">
+      <h2 class="section-title" id="system-heading">System & Network</h2>
+      <div class="settings-card">
+        <!-- Dynamic Fsync -->
+        <div class="setting-row" id="row-dynfsync">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Dynamic Fsync</h3>
+              <span class="setting-badge status-detail" id="badge-dynfsync">Checking...</span>
+            </div>
+            <p>Defers filesystem sync while the screen is on.</p>
+          </div>
+          <label class="switch" aria-label="Toggle dynamic fsync">
+            <input type="checkbox" id="toggle-dynfsync">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <!-- Thermal Throttling -->
+        <div class="setting-row" id="row-thermal">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Thermal Throttling</h3>
+              <span class="setting-badge status-detail" id="badge-thermal">Checking...</span>
+            </div>
+            <p>Limits performance as the device heats up.</p>
+          </div>
+          <label class="switch" aria-label="Toggle thermal throttling">
+            <input type="checkbox" id="toggle-thermal">
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <!-- TCP Congestion Control -->
+        <div class="setting-row setting-row-stack" id="row-tcp">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>TCP Congestion Control</h3>
+              <span class="setting-badge is-neutral status-detail" id="badge-tcp">Detecting...</span>
+            </div>
+            <p>Selects how TCP adjusts its sending rate.</p>
+          </div>
+          <div class="select-wrap">
+            <select class="custom-select" id="select-tcp">
+              <option value="">Detecting available algorithms...</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Wi-Fi Gaming Low Latency -->
+        <div class="setting-row setting-row-stack" id="row-wifi-ll">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Wi-Fi Gaming Low Latency</h3>
+              <span class="setting-badge status-detail" id="badge-wifi-ll">Checking...</span>
+            </div>
+            <p>Disables Wi-Fi power-save sleep, prevents PCIe runtime PM stalls, suppresses background scans, and prioritizes game UDP packets while screen is on.</p>
+          </div>
+          <div class="select-wrap">
+            <select class="custom-select" id="select-wifi-ll">
+              <option value="-1">Auto (Performance Mode)</option>
+              <option value="1">Always On (Screen On)</option>
+              <option value="0">Off</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Device Spoof -->
+    <section class="settings-section" aria-labelledby="device-heading">
+      <h2 class="section-title" id="device-heading">Device</h2>
+      <div class="settings-card">
+        <div class="setting-row setting-row-stack" id="row-spoof">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Device Model Spoof</h3>
+            </div>
+            <p>Changes the model, brand and market name that every app sees, games included. The codename, fingerprint and hardware stay real. Takes effect after a reboot. Changing the brand can hide Xiaomi-only features.</p>
+            <p id="spoof-status" role="status" aria-live="polite">Checking...</p>
+          </div>
+          <div class="select-wrap">
+            <select class="custom-select" id="select-spoof" aria-label="Device preset">
+              <option value="">Custom</option>
+            </select>
+          </div>
+          <div class="spoof-fields">
+            <label>Model<input class="text-input" id="spoof-model" maxlength="64" autocomplete="off" spellcheck="false"></label>
+            <label>Market name<input class="text-input" id="spoof-marketname" maxlength="64" autocomplete="off" spellcheck="false"></label>
+            <label>Brand<input class="text-input" id="spoof-brand" maxlength="64" autocomplete="off" spellcheck="false"></label>
+            <label>Manufacturer<input class="text-input" id="spoof-manufacturer" maxlength="64" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <div class="spoof-actions">
+            <button type="button" class="mglru-btn spoof-save" id="btn-spoof-save" disabled>Save · reboot to apply</button>
+            <button type="button" class="mglru-btn" id="btn-spoof-off" disabled>Turn off</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Diagnostics -->
+    <section class="settings-section" aria-labelledby="diag-heading">
+      <h2 class="section-title" id="diag-heading">Diagnostics</h2>
+      <div class="settings-card">
+        <div class="setting-row" id="row-crashlog">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>SOD & Crash Logger</h3>
+            </div>
+            <p>Saves the kernel log to storage so a freeze or screen of death can be traced after a forced restart. Turn on only while hunting a bug. Applies immediately.</p>
+            <p id="crashlog-status" role="status" aria-live="polite">Checking...</p>
+          </div>
+          <label class="switch" aria-label="Toggle SOD and crash logger">
+            <input type="checkbox" id="toggle-crashlog" disabled>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <button type="button" class="mglru-btn about-refresh" id="btn-crashlog-export" disabled>Export logs to Download</button>
+
+        <div class="setting-row netlog-row" id="row-netlog">
+          <div class="setting-info">
+            <div class="setting-title-row">
+              <h3>Game Network Logger</h3>
+            </div>
+            <p>While a game is open, pings the game server, the internet and your Wi-Fi router every second and records signal strength, so you can see what caused each lag spike. Logs go to Download/Ki-NetLog. Applies immediately.</p>
+            <p id="netlog-status" role="status" aria-live="polite">Checking...</p>
+          </div>
+          <label class="switch" aria-label="Toggle game network logger">
+            <input type="checkbox" id="toggle-netlog" disabled>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="netlog-sessions" id="netlog-sessions" hidden></div>
+      </div>
+    </section>
+
+    <!-- Page Footer Note -->
+    <footer class="page-note">
+      Profile and MGLRU changes apply immediately. Save to apply the other settings.
+    </footer>
+    </div>
+
+    <section class="settings-section" id="about-panel" role="tabpanel" aria-labelledby="tab-about" hidden>
+      <h2 class="section-title">About</h2>
+      <div class="settings-card about-card">
+        <dl class="about-versions" aria-live="polite">
+          <div><dt>Kernel</dt><dd id="about-kernel">Open to check</dd></div>
+          <div><dt>SUSFS · kernel</dt><dd id="about-susfs">Open to check</dd></div>
+          <div><dt>NoMount · driver</dt><dd id="about-nomount">Open to check</dd></div>
+          <div><dt>DroidSpace · app</dt><dd id="about-droidspace">Open to check</dd></div>
+        </dl>
+        <p class="about-note">DroidSpace shows the installed app version, not kernel compatibility.</p>
+        <button type="button" class="mglru-btn about-refresh" id="btn-about-refresh">Refresh versions</button>
+      </div>
+      <h3 class="section-title about-credits-heading" id="credits-heading">Credits</h3>
+      <div class="settings-card" aria-labelledby="credits-heading">
+        <dl class="about-versions about-credits">
+          <div><dt>Developer</dt><dd><a href="https://github.com/Luckyfr1945" target="_blank" rel="noopener noreferrer">Luckyfr1945 ↗</a></dd></div>
+          <div><dt>Contributor</dt><dd><a href="https://github.com/zdanysfa" target="_blank" rel="noopener noreferrer">zdanysfa ↗</a></dd></div>
+        </dl>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Floating Dock Action Bar -->
+  <div class="bottom-dock" id="settings-dock">
+    <button class="btn-apply" id="btn-apply" type="button">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="20 6 9 17 4 12"></polyline>
+      </svg>
+      <span>Apply & Save</span>
+    </button>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast-notice" id="toast" role="status" aria-live="polite">
+    <span class="toast-indicator"></span>
+    <span id="toast-text">Settings applied.</span>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+
+</html>
