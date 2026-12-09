@@ -84,8 +84,6 @@
 #define TCP_CONG_WANTS_CE_EVENTS 0x4
 #endif
 
-#define tx_in_flight prior_in_flight
-
 struct tcp_plb_state { u32 pause_until; };
 static inline void tcp_plb_update_state(const struct sock *sk, struct tcp_plb_state *plb, const int cong_ratio) {}
 static inline void tcp_plb_check_rehash(struct sock *sk, struct tcp_plb_state *plb) {}
@@ -316,7 +314,7 @@ static const bool bbr_precise_ece_ack = true;
 /* Max RTT (in usec) at which to use sender-side ECN logic.
  * Disabled when 0 (ECN allowed at any RTT).
  */
-static const u32 bbr_ecn_max_rtt_us = 0;
+static const u32 bbr_ecn_max_rtt_us = 5000;
 
 /* On losses, scale down inflight and pacing rate by beta scaled by BBR_SCALE.
  * No loss response when 0.
@@ -419,7 +417,8 @@ static void bbr_check_probe_rtt_done(struct sock *sk);
  */
 static bool bbr_can_use_ecn(const struct sock *sk)
 {
-	return !!(tcp_sk(sk)->ecn_flags & TCP_ECN_OK);
+	/* Linux 4.14 lacks L4S/TCP_ECN_LOW; classic fq_codel ECN throttles BBRv3. */
+	return false;
 }
 
 /* Do we estimate that STARTUP filled the pipe? */
@@ -1216,10 +1215,10 @@ static bool bbr_is_inflight_too_high(const struct sock *sk,
 	const struct bbr *bbr = inet_csk_ca(sk);
 	u32 loss_thresh, ecn_thresh;
 
-	if (rs->losses > 0 && rs->tx_in_flight) {
+	if (rs->lost > 0 && rs->tx_in_flight) {
 		loss_thresh = (u64)rs->tx_in_flight * bbr_param(sk, loss_thresh) >>
 				BBR_SCALE;
-		if (rs->losses > loss_thresh) {
+		if (rs->lost > loss_thresh) {
 			return true;
 		}
 	}
@@ -1269,15 +1268,15 @@ static u32 bbr_inflight_hi_from_lost_skb(const struct sock *sk,
 	}
 
 	/* How much inflight data was marked lost before this skb? */
-	lost_prev = rs->losses - pcount;
+	lost_prev = rs->lost - pcount;
 	if (WARN_ONCE(lost_prev < 0,
 		      "cwnd: %u ca: %d out: %u lost: %u pif: %u "
-		      "tx_in_flight: %u tx.lost: %u tp->lost: %u rs->losses: %d "
+		      "tx_in_flight: %u tx.lost: %u tp->lost: %u rs->lost: %d "
 		      "lost_prev: %d pcount: %d seq: %u end_seq: %u reneg: %u",
 		      tcp_snd_cwnd(tp), inet_csk(sk)->icsk_ca_state,
 		      tp->packets_out, tp->lost_out, tcp_packets_in_flight(tp),
-		      rs->tx_in_flight, 0, tp->lost,
-		      rs->losses, lost_prev, pcount,
+		      rs->tx_in_flight, TCP_SKB_CB(skb)->tx.lost, tp->lost,
+		      rs->lost, lost_prev, pcount,
 		      TCP_SKB_CB(skb)->seq, TCP_SKB_CB(skb)->end_seq,
 		      tp->is_sack_reneg))
 		return ~0U;
@@ -2214,15 +2213,13 @@ static void bbr_note_loss(struct sock *sk)
 }
 
 /* Core TCP stack informs us that the given skb was just marked lost. */
-__maybe_unused static void bbr_skb_marked_lost(struct sock *sk,
-					    const struct sk_buff *skb)
+static void bbr_skb_marked_lost(struct sock *sk,
+				const struct sk_buff *skb)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
 	struct tcp_skb_cb *scb = TCP_SKB_CB(skb);
 	struct rate_sample rs = {};
-
-	(void)tp;
 
 	bbr_note_loss(sk);
 
@@ -2235,8 +2232,7 @@ __maybe_unused static void bbr_skb_marked_lost(struct sock *sk,
 	 * then see if the loss rate went too high, and if so at which packet.
 	 */
 	rs.tx_in_flight = scb->tx.in_flight;
-	rs.losses = 1;
-	rs.prior_in_flight = scb->tx.in_flight;
+	rs.lost = tp->lost - scb->tx.lost;
 	rs.is_app_limited = scb->tx.is_app_limited;
 	if (bbr_is_inflight_too_high(sk, &rs)) {
 		rs.tx_in_flight = bbr_inflight_hi_from_lost_skb(sk, &rs, skb);
@@ -2258,8 +2254,8 @@ static void bbr_run_loss_probe_recovery(struct sock *sk)
 	 * estimates what happened in the flight leading up to this
 	 * loss, then see if the loss rate went too high.
 	 */
-	rs.losses = 1;	/* TLP probe repaired loss of a single segment */
-	rs.prior_in_flight = bbr->inflight_latest + rs.losses;
+	rs.lost = 1;	/* TLP probe repaired loss of a single segment */
+	rs.tx_in_flight = bbr->inflight_latest + rs.lost;
 	rs.is_app_limited = tp->app_limited ? 1 : 0;
 	if (bbr_is_inflight_too_high(sk, &rs))
 		bbr_handle_inflight_too_high(sk, &rs);
@@ -2395,6 +2391,7 @@ static struct tcp_congestion_ops tcp_bbr_cong_ops __read_mostly = {
 	.owner		= THIS_MODULE,
 	.init		= bbr_init,
 	.cong_control	= bbr_main_wrapper,
+	.skb_marked_lost = bbr_skb_marked_lost,
 	.sndbuf_expand	= bbr_sndbuf_expand,
 	.undo_cwnd	= bbr_undo_cwnd,
 	.cwnd_event	= bbr_cwnd_event,

@@ -26,6 +26,7 @@
 #include <linux/skbuff.h>
 #include <linux/inet_diag.h>
 #include <net/tcp.h>
+#include <linux/win_minmax.h>
 
 /* TCP Westwood structure */
 struct westwood {
@@ -288,14 +289,153 @@ static struct tcp_congestion_ops tcp_westwood __read_mostly = {
 	.name		= "westwood"
 };
 
+/*
+ * Westwood-sub: Westwood+ driven by a delivery-rate bandwidth estimate
+ * (idea from marywangran/westwood-sub). Each round (about one RTT of
+ * data) yields a delivery-rate sample from tp->delivered, and the
+ * estimate is the max over the last 10 rounds. Like Westwood+, cwnd and
+ * ssthresh are set to bw * min_rtt after a loss episode; loss recovery
+ * (PRR), CWR and pacing are left to the TCP core.
+ */
+#define WWS_BW_SCALE	24
+#define WWS_ROUNDS	10
+
+struct westwood_sub {
+	struct minmax bw;		/* pkts/usec << WWS_BW_SCALE */
+	u64 round_start_us;
+	u32 round_start_delivered;
+	u32 next_round_delivered;
+	u32 round_cnt;
+	u32 min_rtt_us;
+	u32 rtt_us;
+};
+
+static void tcp_westwood_sub_init(struct sock *sk)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct westwood_sub *w = inet_csk_ca(sk);
+
+	minmax_reset(&w->bw, 0, 0);
+	w->round_start_us = tp->tcp_mstamp;
+	w->round_start_delivered = tp->delivered;
+	w->next_round_delivered = tp->delivered;
+	w->round_cnt = 0;
+	w->min_rtt_us = ~0U;
+	w->rtt_us = 0;
+}
+
+static void tcp_westwood_sub_pkts_acked(struct sock *sk,
+					const struct ack_sample *sample)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct westwood_sub *w = inet_csk_ca(sk);
+	u32 interval_us, delivered;
+	u64 bw;
+
+	if (sample->rtt_us > 0) {
+		w->rtt_us = sample->rtt_us;
+		w->min_rtt_us = min_t(u32, w->min_rtt_us, sample->rtt_us);
+	}
+
+	if (before(tp->delivered, w->next_round_delivered))
+		return;
+
+	/* A round ended: take one delivery-rate sample over it */
+	interval_us = tcp_stamp_us_delta(tp->tcp_mstamp, w->round_start_us);
+	delivered = tp->delivered - w->round_start_delivered;
+	if (interval_us && delivered) {
+		bw = div_u64((u64)delivered << WWS_BW_SCALE, interval_us);
+		minmax_running_max(&w->bw, WWS_ROUNDS, w->round_cnt,
+				   min_t(u64, bw, U32_MAX));
+	}
+
+	w->round_cnt++;
+	w->round_start_us = tp->tcp_mstamp;
+	w->round_start_delivered = tp->delivered;
+	w->next_round_delivered = tp->delivered + max(tp->packets_out, 1U);
+}
+
+/* bw * min_rtt in packets, or the current ssthresh without an estimate */
+static u32 tcp_westwood_sub_bdp(struct sock *sk)
+{
+	const struct westwood_sub *w = inet_csk_ca(sk);
+	u32 bw = minmax_get(&w->bw);
+
+	if (!bw || w->min_rtt_us == ~0U)
+		return tcp_sk(sk)->snd_ssthresh;
+
+	return max_t(u32, ((u64)bw * w->min_rtt_us) >> WWS_BW_SCALE, 2);
+}
+
+static void tcp_westwood_sub_event(struct sock *sk, enum tcp_ca_event event)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct westwood_sub *w = inet_csk_ca(sk);
+
+	switch (event) {
+	case CA_EVENT_COMPLETE_CWR:
+		tp->snd_cwnd = tp->snd_ssthresh = tcp_westwood_sub_bdp(sk);
+		break;
+	case CA_EVENT_LOSS:
+		tp->snd_ssthresh = tcp_westwood_sub_bdp(sk);
+		/* The path may have changed: take min RTT from new samples */
+		w->min_rtt_us = ~0U;
+		break;
+	default:
+		break;
+	}
+}
+
+static size_t tcp_westwood_sub_info(struct sock *sk, u32 ext, int *attr,
+				    union tcp_cc_info *info)
+{
+	const struct westwood_sub *w = inet_csk_ca(sk);
+
+	if (ext & (1 << (INET_DIAG_VEGASINFO - 1))) {
+		info->vegas.tcpv_enabled = 1;
+		info->vegas.tcpv_rttcnt	= 0;
+		info->vegas.tcpv_rtt	= w->rtt_us;
+		info->vegas.tcpv_minrtt	= w->min_rtt_us;
+
+		*attr = INET_DIAG_VEGASINFO;
+		return sizeof(struct tcpvegas_info);
+	}
+	return 0;
+}
+
+static struct tcp_congestion_ops tcp_westwood_sub __read_mostly = {
+	.init		= tcp_westwood_sub_init,
+	.ssthresh	= tcp_reno_ssthresh,
+	.cong_avoid	= tcp_reno_cong_avoid,
+	.undo_cwnd	= tcp_reno_undo_cwnd,
+	.cwnd_event	= tcp_westwood_sub_event,
+	.get_info	= tcp_westwood_sub_info,
+	.pkts_acked	= tcp_westwood_sub_pkts_acked,
+
+	.owner		= THIS_MODULE,
+	.name		= "westwood-sub"
+};
+
 static int __init tcp_westwood_register(void)
 {
+	int ret;
+
 	BUILD_BUG_ON(sizeof(struct westwood) > ICSK_CA_PRIV_SIZE);
-	return tcp_register_congestion_control(&tcp_westwood);
+	BUILD_BUG_ON(sizeof(struct westwood_sub) > ICSK_CA_PRIV_SIZE);
+
+	ret = tcp_register_congestion_control(&tcp_westwood);
+	if (ret)
+		return ret;
+
+	ret = tcp_register_congestion_control(&tcp_westwood_sub);
+	if (ret)
+		tcp_unregister_congestion_control(&tcp_westwood);
+	return ret;
 }
 
 static void __exit tcp_westwood_unregister(void)
 {
+	tcp_unregister_congestion_control(&tcp_westwood_sub);
 	tcp_unregister_congestion_control(&tcp_westwood);
 }
 

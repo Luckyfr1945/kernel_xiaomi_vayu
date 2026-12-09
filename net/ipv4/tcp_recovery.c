@@ -4,9 +4,14 @@
 
 int sysctl_tcp_recovery __read_mostly = TCP_RACK_LOSS_DETECTION;
 
-static void tcp_rack_mark_skb_lost(struct sock *sk, struct sk_buff *skb)
+void tcp_mark_skb_lost(struct sock *sk, struct sk_buff *skb)
 {
+	const struct inet_connection_sock *icsk = inet_csk(sk);
 	struct tcp_sock *tp = tcp_sk(sk);
+	u8 sacked = TCP_SKB_CB(skb)->sacked;
+	/* First loss of this skb, or a retransmission lost again */
+	bool new_loss = !(sacked & TCPCB_SACKED_ACKED) &&
+			(!(sacked & TCPCB_LOST) || (sacked & TCPCB_SACKED_RETRANS));
 
 	tcp_skb_mark_lost_uncond_verify(tp, skb);
 	if (TCP_SKB_CB(skb)->sacked & TCPCB_SACKED_RETRANS) {
@@ -16,6 +21,8 @@ static void tcp_rack_mark_skb_lost(struct sock *sk, struct sk_buff *skb)
 		NET_ADD_STATS(sock_net(sk), LINUX_MIB_TCPLOSTRETRANSMIT,
 			      tcp_skb_pcount(skb));
 	}
+	if (new_loss && icsk->icsk_ca_ops->skb_marked_lost)
+		icsk->icsk_ca_ops->skb_marked_lost(sk, skb);
 }
 
 static bool tcp_rack_sent_after(u64 t1, u64 t2, u32 seq1, u32 seq2)
@@ -84,7 +91,7 @@ static void tcp_rack_detect_loss(struct sock *sk, u32 *reo_timeout)
 			s32 remaining = tp->rack.rtt_us + reo_wnd - elapsed;
 
 			if (remaining < 0) {
-				tcp_rack_mark_skb_lost(sk, skb);
+				tcp_mark_skb_lost(sk, skb);
 				continue;
 			}
 
