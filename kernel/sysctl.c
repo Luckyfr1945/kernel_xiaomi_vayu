@@ -1734,6 +1734,17 @@ static struct ctl_table vm_table[] = {
 		.extra1		= &one,
 		.extra2		= &one_thousand,
 	},
+#ifdef CONFIG_SWAP
+	{
+		.procname	= "kcompressd",
+		.data		= &sysctl_kcompressd,
+		.maxlen		= sizeof(sysctl_kcompressd),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one,
+	},
+#endif
 	{
 		.procname	= "extra_free_kbytes",
 		.data		= &extra_free_kbytes,

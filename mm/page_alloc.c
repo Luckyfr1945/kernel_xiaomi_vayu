@@ -6318,6 +6318,7 @@ static void __paginginit free_area_init_core(struct pglist_data *pgdat)
 {
 	enum zone_type j;
 	int nid = pgdat->node_id;
+	int hid;
 
 	pgdat_resize_init(pgdat);
 #ifdef CONFIG_NUMA_BALANCING
@@ -6331,6 +6332,10 @@ static void __paginginit free_area_init_core(struct pglist_data *pgdat)
 	pgdat->split_queue_len = 0;
 #endif
 	init_waitqueue_head(&pgdat->kswapd_wait);
+	for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
+		init_waitqueue_head(&pgdat->kcompressd_wait[hid]);
+		spin_lock_init(&pgdat->kcompress_lock[hid]);
+	}
 	init_waitqueue_head(&pgdat->pfmemalloc_wait);
 #ifdef CONFIG_COMPACTION
 	init_waitqueue_head(&pgdat->kcompactd_wait);

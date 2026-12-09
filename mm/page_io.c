@@ -24,6 +24,9 @@
 #include <linux/blkdev.h>
 #include <linux/psi.h>
 #include <linux/uio.h>
+#include <linux/kfifo.h>
+#include <linux/kthread.h>
+#include <linux/slab.h>
 #include <linux/sched/task.h>
 #include <asm/pgtable.h>
 
@@ -194,6 +197,50 @@ bad_bmap:
  * We may have stale swap cache pages in memory: notice
  * them here and get rid of the unnecessary final write.
  */
+int sysctl_kcompressd = 1;
+
+static bool swap_sched_async_compress(struct page *page)
+{
+	struct swap_info_struct *sis;
+	pg_data_t *pgdat = page_pgdat(page);
+	static atomic_t rr_cursor = ATOMIC_INIT(0);
+	unsigned int start_hid, i;
+	int hid;
+
+	if (!READ_ONCE(sysctl_kcompressd))
+		return false;
+
+	if (!current_is_kswapd())
+		return false;
+
+	if (!PageAnon(page))
+		return false;
+
+	sis = page_swap_info(page);
+	if (!(READ_ONCE(sis->flags) & SWP_SYNCHRONOUS_IO) &&
+	    !(sis->bdev && sis->bdev->bd_disk &&
+	      sis->bdev->bd_disk->fops->swap_slot_free_notify))
+		return false;
+
+	start_hid = (unsigned int)atomic_inc_return(&rr_cursor) %
+		    MAX_KCOMPRESSD_THREADS;
+	for (i = 0; i < MAX_KCOMPRESSD_THREADS; i++) {
+		hid = (start_hid + i) % MAX_KCOMPRESSD_THREADS;
+		if (unlikely(!READ_ONCE(pgdat->kcompressd[hid])))
+			continue;
+
+		if (pgdat->kcompress_fifo[hid] &&
+		    kfifo_avail(pgdat->kcompress_fifo[hid]) >= sizeof(page) &&
+		    kfifo_in_spinlocked(pgdat->kcompress_fifo[hid], &page,
+					sizeof(page), &pgdat->kcompress_lock[hid])) {
+			wake_up_interruptible(&pgdat->kcompressd_wait[hid]);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 int swap_writepage(struct page *page, struct writeback_control *wbc)
 {
 	int ret = 0;
@@ -208,9 +255,70 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 		end_page_writeback(page);
 		goto out;
 	}
+	if (swap_sched_async_compress(page))
+		return 0;
+
 	ret = __swap_writepage(page, wbc, end_swap_bio_write);
 out:
 	return ret;
+}
+
+int kcompressd(void *p)
+{
+	struct kcompressd_data *kcd = (struct kcompressd_data *)p;
+	pg_data_t *pgdat = kcd->pgdat;
+	int hid = kcd->hid;
+	struct page *page;
+	struct writeback_control wbc = {
+		.sync_mode = WB_SYNC_NONE,
+		.nr_to_write = SWAP_CLUSTER_MAX,
+		.range_start = 0,
+		.range_end = LLONG_MAX,
+		.for_reclaim = 1,
+	};
+
+	while (!kthread_should_stop() ||
+	       !kfifo_is_empty(pgdat->kcompress_fifo[hid])) {
+		wait_event_interruptible(pgdat->kcompressd_wait[hid],
+				!kfifo_is_empty(pgdat->kcompress_fifo[hid]) ||
+				kthread_should_stop());
+
+		while (!kfifo_is_empty(pgdat->kcompress_fifo[hid])) {
+			if (kfifo_out(pgdat->kcompress_fifo[hid],
+				      &page, sizeof(page))) {
+				__swap_writepage(page, &wbc,
+						 end_swap_bio_write);
+				cond_resched();
+			}
+		}
+	}
+
+	kfree(kcd);
+	return 0;
+}
+
+void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
+{
+	struct page *page;
+	struct writeback_control wbc = {
+		.sync_mode = WB_SYNC_NONE,
+		.nr_to_write = SWAP_CLUSTER_MAX,
+		.range_start = 0,
+		.range_end = LLONG_MAX,
+		.for_reclaim = 1,
+	};
+
+	if (!pgdat->kcompress_fifo[hid] ||
+	    !kfifo_initialized(pgdat->kcompress_fifo[hid]))
+		return;
+
+	while (!kfifo_is_empty(pgdat->kcompress_fifo[hid])) {
+		if (!kfifo_out(pgdat->kcompress_fifo[hid],
+				&page, sizeof(page)))
+			break;
+		__swap_writepage(page, &wbc, end_swap_bio_write);
+		cond_resched();
+	}
 }
 
 static inline void count_swpout_vm_event(struct page *page)

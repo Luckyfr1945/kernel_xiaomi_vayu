@@ -18,6 +18,8 @@
 #include <linux/pageblock-flags.h>
 #include <linux/page-flags-layout.h>
 #include <linux/atomic.h>
+
+struct kfifo;
 #include <asm/page.h>
 
 /* Free memory management - zoned buddy allocator.  */
@@ -672,6 +674,13 @@ typedef struct pglist_data {
 
 	int kswapd_failures;		/* Number of 'reclaimed == 0' runs */
 
+#define MAX_KCOMPRESSD_THREADS 2
+#define KCOMPRESS_FIFO_SIZE 128
+	wait_queue_head_t kcompressd_wait[MAX_KCOMPRESSD_THREADS];
+	struct task_struct *kcompressd[MAX_KCOMPRESSD_THREADS];
+	struct kfifo *kcompress_fifo[MAX_KCOMPRESSD_THREADS];
+	spinlock_t kcompress_lock[MAX_KCOMPRESSD_THREADS];
+
 #ifdef CONFIG_COMPACTION
 	int kcompactd_max_order;
 	enum zone_type kcompactd_classzone_idx;
@@ -739,6 +748,11 @@ typedef struct pglist_data {
 	struct per_cpu_nodestat __percpu *per_cpu_nodestats;
 	atomic_long_t		vm_stat[NR_VM_NODE_STAT_ITEMS];
 } pg_data_t;
+
+struct kcompressd_data {
+	pg_data_t *pgdat;
+	int hid;
+};
 
 #define node_present_pages(nid)	(NODE_DATA(nid)->node_present_pages)
 #define node_spanned_pages(nid)	(NODE_DATA(nid)->node_spanned_pages)

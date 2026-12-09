@@ -1003,6 +1003,10 @@ static ssize_t comp_algorithm_store(struct device *dev,
 	if (sz > 0 && compressor[sz - 1] == '\n')
 		compressor[sz - 1] = 0x00;
 
+	if ((!strcmp(compressor, "lzo") || !strcmp(compressor, "lzo-rle")) &&
+	    zcomp_available_algorithm("lz4"))
+		strlcpy(compressor, "lz4", sizeof(compressor));
+
 	if (!zcomp_available_algorithm(compressor))
 		return -EINVAL;
 
@@ -1827,7 +1831,7 @@ static ssize_t disksize_store(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 	int err;
 
-	disksize = (u64)4096 * SZ_1M;
+	disksize = memparse(buf, NULL);
 	if (!disksize)
 		return -EINVAL;
 

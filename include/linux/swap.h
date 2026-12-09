@@ -396,6 +396,10 @@ int add_swap_extent(struct swap_info_struct *sis, unsigned long start_page,
 int generic_swapfile_activate(struct swap_info_struct *, struct file *,
 		sector_t *);
 
+extern int sysctl_kcompressd;
+int kcompressd(void *p);
+void kcompressd_drain_queue(struct pglist_data *pgdat, int hid);
+
 /* linux/mm/swap_state.c */
 /* One swap address space for each 64M swap space */
 #define SWAP_ADDRESS_SPACE_SHIFT	14
@@ -543,6 +547,15 @@ static inline struct page *swapin_readahead(swp_entry_t swp, gfp_t gfp_mask,
 static inline int swap_writepage(struct page *p, struct writeback_control *wbc)
 {
 	return 0;
+}
+
+static inline int kcompressd(void *p)
+{
+	return 0;
+}
+
+static inline void kcompressd_drain_queue(struct pglist_data *pgdat, int hid)
+{
 }
 
 static inline struct page *lookup_swap_cache(swp_entry_t swp,
