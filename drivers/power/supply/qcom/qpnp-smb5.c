@@ -1356,13 +1356,13 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 		rc = smblib_set_prop_pd_active(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_PD_AUTHENTICATION:
-		chg->pd_verifed = val->intval;
+		chg->pd_verifed = !!val->intval;
 		/*if set pd authentication auto set fastcharge mode*/
 		/*do not break here*/
 	case POWER_SUPPLY_PROP_FASTCHARGE_MODE:
 		power_supply_changed(chg->usb_psy);
 		if (chg->support_ffc) {
-			rc = smblib_set_fastcharge_mode(chg, val->intval);
+			rc = smblib_set_fastcharge_mode(chg, !!val->intval);
 		}
 		schedule_delayed_work(&chg->report_soc_decimal_work,
 				msecs_to_jiffies(REPORT_SOC_DECIMAL_MS));

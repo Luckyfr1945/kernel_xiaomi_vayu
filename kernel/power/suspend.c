@@ -396,19 +396,34 @@ void __weak arch_suspend_enable_irqs(void)
  */
 static int suspend_enter(suspend_state_t state, bool *wakeup)
 {
+	unsigned int failed_dev_seq_before;
 	int error, last_dev;
 
+	/*
+	 * suspend_stats.failed_devs[] is a two-entry ring that also keeps
+	 * names from earlier phases and earlier suspend attempts, so the
+	 * entry the abort path prints is only meaningful if the call that
+	 * just failed actually recorded a device.  failed_dev_seq tells the
+	 * two cases apart even when the same device fails twice in a row.
+	 */
 	error = platform_suspend_prepare(state);
 	if (error)
 		goto Platform_finish;
 
+	failed_dev_seq_before = suspend_stats.failed_dev_seq;
 	error = dpm_suspend_late(PMSG_SUSPEND);
 	if (error) {
-		last_dev = suspend_stats.last_failed_dev + REC_FAILED_NUM - 1;
-		last_dev %= REC_FAILED_NUM;
 		pr_err("late suspend of devices failed\n");
-		log_suspend_abort_reason("late suspend of %s device failed",
-					 suspend_stats.failed_devs[last_dev]);
+		if (suspend_stats.failed_dev_seq != failed_dev_seq_before) {
+			last_dev = suspend_stats.last_failed_dev +
+				   REC_FAILED_NUM - 1;
+			last_dev %= REC_FAILED_NUM;
+			log_suspend_abort_reason("late suspend of %s device failed",
+						 suspend_stats.failed_devs[last_dev]);
+		} else {
+			log_suspend_abort_reason("late suspend aborted (%d), no device failed",
+						 error);
+		}
 		goto Platform_finish;
 	}
 	error = platform_suspend_prepare_late(state);
@@ -420,13 +435,23 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		goto Platform_early_resume;
 	}
 
+	failed_dev_seq_before = suspend_stats.failed_dev_seq;
 	error = dpm_suspend_noirq(PMSG_SUSPEND);
 	if (error) {
-		last_dev = suspend_stats.last_failed_dev + REC_FAILED_NUM - 1;
-		last_dev %= REC_FAILED_NUM;
 		pr_err("noirq suspend of devices failed\n");
-		log_suspend_abort_reason("noirq suspend of %s device failed",
-					 suspend_stats.failed_devs[last_dev]);
+		if (suspend_stats.failed_dev_seq != failed_dev_seq_before) {
+			last_dev = suspend_stats.last_failed_dev +
+				   REC_FAILED_NUM - 1;
+			last_dev %= REC_FAILED_NUM;
+			log_suspend_abort_reason("noirq suspend of %s device failed",
+						 suspend_stats.failed_devs[last_dev]);
+		} else if (error == -EBUSY) {
+			log_suspend_abort_reason("noirq suspend aborted (%d) by wakeup",
+						 error);
+		} else {
+			log_suspend_abort_reason("noirq suspend aborted (%d), no device failed",
+						 error);
+		}
 		goto Platform_early_resume;
 	}
 	error = platform_suspend_prepare_noirq(state);

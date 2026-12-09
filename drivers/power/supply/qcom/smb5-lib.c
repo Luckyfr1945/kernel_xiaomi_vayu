@@ -967,17 +967,21 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 				"do not setfastcharge mode\n", pval.intval);
 		enable = false;
 	}
-	/*if temp > 450 or temp < 150 do not set fastcharge flag*/
+	/*if temp > ffc_high_tbat or temp < ffc_low_tbat do not set fastcharge flag*/
 	rc = power_supply_get_property(chg->bms_psy,
 					POWER_SUPPLY_PROP_TEMP, &pval);
 	if (rc < 0) {
-		smblib_err(chg, "Couldn't get bms capacity:%d\n", rc);
-		goto set_term;
-	}
-	batt_temp = pval.intval;
-	if (enable && (pval.intval >= chg->ffc_high_tbat || pval.intval <= chg->ffc_low_tbat)) {
-		pr_info("tbat out of range, don't enable ffc\n");
-		enable = false;
+		smblib_err(chg, "Couldn't get bms temperature:%d\n", rc);
+		/* Apply the requested mode with a neutral temperature so the
+		 * FCC and float-voltage votes below are not skipped. */
+		batt_temp = (chg->ffc_high_tbat + chg->ffc_low_tbat) / 2;
+	} else {
+		batt_temp = pval.intval;
+		if (enable && (batt_temp >= chg->ffc_high_tbat ||
+			       batt_temp <= chg->ffc_low_tbat)) {
+			pr_info("tbat out of range, don't enable ffc\n");
+			enable = false;
+		}
 	}
 
 	pval.intval = enable;
@@ -1011,7 +1015,7 @@ set_term:
 	smb5_config_iterm(chg, termi, 50);
 
 	rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
-			!enable, PD_UNVERIFED_CURRENT);
+			!enable && !chg->pd_verifed, PD_UNVERIFED_CURRENT);
 
 	rc = vote(chg->fv_votable, PD_VERIFED_VOTER,
 			!enable, PD_UNVERIFED_VOLTAGE);
@@ -2428,7 +2432,8 @@ int smblib_get_prop_input_suspend(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
 	val->intval
-		= (get_client_vote(chg->usb_icl_votable, USER_VOTER) == 0)
+		= chg->bypass_active
+		 || (get_client_vote(chg->usb_icl_votable, USER_VOTER) == 0)
 		 || get_client_vote(chg->dc_suspend_votable, USER_VOTER);
 	return 0;
 }
@@ -3627,6 +3632,30 @@ int smblib_set_bypass(struct smb_charger *chg, bool en)
 
 	mutex_unlock(&chg->bypass_lock);
 
+	if (en) {
+		struct power_supply *cp_psy;
+		struct power_supply *cp_sec_psy;
+		union power_supply_propval cp_val = { .intval = 0 };
+
+		cp_psy = power_supply_get_by_name("bq2597x-master");
+		if (!cp_psy)
+			cp_psy = power_supply_get_by_name("bq2597x-standalone");
+		if (cp_psy) {
+			power_supply_set_property(cp_psy,
+						  POWER_SUPPLY_PROP_CHARGING_ENABLED,
+						  &cp_val);
+			power_supply_put(cp_psy);
+		}
+
+		cp_sec_psy = power_supply_get_by_name("bq2597x-slave");
+		if (cp_sec_psy) {
+			power_supply_set_property(cp_sec_psy,
+						  POWER_SUPPLY_PROP_CHARGING_ENABLED,
+						  &cp_val);
+			power_supply_put(cp_sec_psy);
+		}
+	}
+
 	power_supply_changed(chg->batt_psy);
 	if (chg->usb_psy)
 		power_supply_changed(chg->usb_psy);
@@ -3648,8 +3677,8 @@ static int smblib_get_screen_on_clamped_level(struct smb_charger *chg, int raw_l
 	 * Protects hardware only if battery reaches critical 49.0°C.
 	 */
 	if (chg->force_fast_charge > 0) {
-		smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_TEMP, &batt_temp);
-		if (batt_temp.intval >= 490)
+		if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_TEMP, &batt_temp) < 0 ||
+		    batt_temp.intval >= 490)
 			return raw_level;
 		return 0;
 	}
@@ -3657,7 +3686,8 @@ static int smblib_get_screen_on_clamped_level(struct smb_charger *chg, int raw_l
 	if (!chg->screen_on_fast_charge || !chg->screen_is_on)
 		return raw_level;
 
-	smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_TEMP, &batt_temp);
+	if (smblib_get_prop_from_bms(chg, POWER_SUPPLY_PROP_TEMP, &batt_temp) < 0)
+		return raw_level;
 
 	/*
 	 * Screen-On Fast Charge:
@@ -3710,6 +3740,11 @@ int smblib_screen_notifier_cb(struct notifier_block *nb,
 	}
 
 	if (chg->screen_on_fast_charge || chg->force_fast_charge) {
+		union power_supply_propval usb_present = {0, };
+
+		if (smblib_get_prop_usb_present(chg, &usb_present) < 0 || !usb_present.intval)
+			return NOTIFY_OK;
+
 		if (chg->screen_is_on || chg->force_fast_charge)
 			chg->system_temp_level = smblib_get_screen_on_clamped_level(chg, chg->raw_system_temp_level);
 		else
@@ -3732,7 +3767,7 @@ int smblib_set_screen_on_fast_charge(struct smb_charger *chg, int val)
 	chg->screen_on_fast_charge = val;
 	pr_info("smb5: screen_on_fast_charge set to %d\n", val);
 
-	if (chg->screen_is_on && chg->screen_on_fast_charge)
+	if (chg->force_fast_charge > 0 || (chg->screen_is_on && chg->screen_on_fast_charge))
 		chg->system_temp_level = smblib_get_screen_on_clamped_level(chg, chg->raw_system_temp_level);
 	else
 		chg->system_temp_level = chg->raw_system_temp_level;
@@ -3797,6 +3832,11 @@ int smblib_set_force_fast_charge(struct smb_charger *chg, int val)
 				vote(chg->usb_icl_votable, USB_PSY_VOTER, true, chg->force_fast_charge_ua);
 			else
 				vote(chg->usb_icl_votable, USB_PSY_VOTER, true, SDP_CURRENT_UA);
+		} else if (chg->real_charger_type == POWER_SUPPLY_TYPE_USB_FLOAT) {
+			if (chg->force_fast_charge > 0)
+				vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, chg->force_fast_charge_ua);
+			else
+				vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, FLOAT_CHARGER_UA);
 		}
 	}
 
@@ -8358,6 +8398,12 @@ static void typec_src_removal(struct smb_charger *chg)
 	cancel_delayed_work_sync(&chg->pl_enable_work);
 	cancel_delayed_work_sync(&chg->raise_qc3_vbus_work);
 	cancel_delayed_work_sync(&chg->check_init_boot);
+
+	/* reset bypass charging */
+	if (chg->bypass_active) {
+		pr_info("SMB5: charger unplugged, resetting bypass charging\n");
+		smblib_set_bypass(chg, false);
+	}
 
 	/* reset input current limit voters */
 	vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,

@@ -63,6 +63,7 @@ struct suspend_stats {
 	int	failed_resume_early;
 	int	failed_resume_noirq;
 #define	REC_FAILED_NUM	2
+	unsigned int failed_dev_seq;
 	int	last_failed_dev;
 	char	failed_devs[REC_FAILED_NUM][40];
 	int	last_failed_errno;
@@ -80,6 +81,7 @@ static inline void dpm_save_failed_dev(const char *name)
 		sizeof(suspend_stats.failed_devs[0]));
 	suspend_stats.last_failed_dev++;
 	suspend_stats.last_failed_dev %= REC_FAILED_NUM;
+	suspend_stats.failed_dev_seq++;
 }
 
 static inline void dpm_save_failed_errno(int err)
