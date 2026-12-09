@@ -85,7 +85,7 @@ compile() {
         O="$objdir" \
         ARCH="arm64" \
         SUBARCH="arm64" \
-        DTC_EXT="dtc" \
+        DTC_EXT="$(command -v dtc || true)" \
         CLANG_TRIPLE="aarch64-linux-gnu-" \
         CROSS_COMPILE="aarch64-linux-gnu-" \
         CROSS_COMPILE_ARM32="arm-linux-gnueabi-" \
