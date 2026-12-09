@@ -19,8 +19,13 @@ void kgsl_set_performance_mode(bool enable);
 void sched_set_updown_migrate(unsigned int up, unsigned int down);
 void sched_set_group_updown_migrate(unsigned int up_pct, unsigned int down_pct);
 int sched_set_boost(int type);
-void ki_cpufreq_reset_idle_floors(int mode);
+int ki_cpufreq_reset_idle_floors(int mode);
+int ki_cpufreq_set_limits(unsigned int cpu, unsigned int min_freq, unsigned int max_freq);
+unsigned int ki_cpufreq_get_max(unsigned int cpu);
 int ki_get_active_profile(void);
+bool ki_wifi_low_latency_enabled(void);
+int ki_wifi_low_latency_register_cb(void (*cb)(bool enable));
+void ki_wifi_low_latency_unregister_cb(void (*cb)(bool enable));
 
 extern int current_profile_mode;
 extern bool ki_thermal_throttle_enabled;

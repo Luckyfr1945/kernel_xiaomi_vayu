@@ -46,14 +46,22 @@ EXPORT_SYMBOL_GPL(ki_get_active_profile);
 
 /*
  * Screen-off Auto Battery:
- * Screen off  -> after KI_SCREEN_OFF_DELAY_MS switch to Battery profile.
+ * Screen off  -> immediately tear down GPU perf, thermal bypass, and Wi-Fi LL;
+ *                after KI_SCREEN_OFF_DELAY_MS switch to Battery profile.
  * Screen on   -> restore the user's profile immediately (via early DRM blank).
  * The delay avoids flapping from proximity-sensor blanking during calls.
  */
-#define KI_SCREEN_OFF_DELAY_MS	3000
+#define KI_SCREEN_OFF_DELAY_MS	5000
 static bool ki_screen_off_battery = true;
+static int ki_user_thermal_throttle = -1; /* -1 = follow profile, 0 = disabled, 1 = enabled */
+static int ki_user_wifi_low_latency = -1; /* -1 = auto (Performance + screen on), 0 = off, 1 = always on while screen on */
+static bool ki_wifi_low_latency_active;
+static DEFINE_MUTEX(ki_wifi_cb_mutex);
+static void (*ki_wifi_ll_cb)(bool enable);
 static bool ki_screen_on = true;
+static bool ki_battery_armed;
 static struct delayed_work ki_screen_work;
+static struct work_struct ki_screen_off_work;
 
 static const char * const profile_names[] = {
 	[KI_PROFILE_BATTERY] = "battery",
@@ -61,17 +69,16 @@ static const char * const profile_names[] = {
 	[KI_PROFILE_PERFORMANCE] = "performance",
 };
 
-extern int vm_swappiness;
 extern int watermark_scale_factor;
 extern int sysctl_compact_unevictable_allowed;
 extern int sysctl_vfs_cache_pressure;
 
 /*
- * Thermal Auto-Guard (Performance mode only):
+ * Thermal Auto-Guard (when thermal_throttle is disabled):
  * Thermal bypass stays active for max FPS, but throttling is re-armed when
  * CPU/GPU die >= 85C, body (quiet_therm) >= 46C, or battery >= 45C.
  * Released again once die <= 75C, body <= 42C, and battery <= 41C.
- * Polls every 2s, only while Performance is active.
+ * Polls every 2s while screen is on and thermal bypass is active.
  */
 #define KI_GUARD_POLL_MS	2000
 #define KI_GUARD_DIE_HOT	85000 /* 85.0°C */
@@ -91,6 +98,7 @@ static struct thermal_zone_device *ki_guard_die_tz[ARRAY_SIZE(ki_guard_die_zones
 static struct thermal_zone_device *ki_guard_skin_tz;
 static bool ki_guard_resolved;
 static bool ki_guard_tripped;
+static bool ki_guard_parked;
 static struct delayed_work ki_guard_work;
 
 bool ki_thermal_throttle_enabled = true;
@@ -157,10 +165,11 @@ static void ki_guard_work_fn(struct work_struct *work)
 	bool clear = false;
 	unsigned long flags;
 
-	if (READ_ONCE(ki_active_mode) != KI_PROFILE_PERFORMANCE) {
+	if (!READ_ONCE(ki_screen_on)) {
 		spin_lock_irqsave(&ki_guard_lock, flags);
 		ki_guard_tripped = false;
-		ki_thermal_throttle_enabled = true;
+		ki_guard_parked = true;
+		WRITE_ONCE(ki_thermal_throttle_enabled, true);
 		spin_unlock_irqrestore(&ki_guard_lock, flags);
 		return;
 	}
@@ -183,22 +192,22 @@ static void ki_guard_work_fn(struct work_struct *work)
 
 	spin_lock_irqsave(&ki_guard_lock, flags);
 
-	/* Re-check active mode under spinlock to eliminate races with apply_ki_profile */
-	if (READ_ONCE(ki_active_mode) != KI_PROFILE_PERFORMANCE) {
+	if (!READ_ONCE(ki_screen_on)) {
 		ki_guard_tripped = false;
-		ki_thermal_throttle_enabled = true;
+		ki_guard_parked = true;
+		WRITE_ONCE(ki_thermal_throttle_enabled, true);
 		spin_unlock_irqrestore(&ki_guard_lock, flags);
 		return;
 	}
 
 	if (trip && !ki_guard_tripped) {
 		ki_guard_tripped = true;
-		ki_thermal_throttle_enabled = true;
+		WRITE_ONCE(ki_thermal_throttle_enabled, true);
 		pr_info("ki_profile: guard tripped (die=%d skin=%d batt=%d), throttle re-armed\n",
 			max_die, skin, batt);
 	} else if (clear && ki_guard_tripped) {
 		ki_guard_tripped = false;
-		ki_thermal_throttle_enabled = false;
+		WRITE_ONCE(ki_thermal_throttle_enabled, false);
 		pr_info("ki_profile: guard cooled (die=%d skin=%d batt=%d), gaming unlocked\n",
 			max_die, skin, batt);
 	}
@@ -211,6 +220,7 @@ static void ki_guard_work_fn(struct work_struct *work)
 /* Representative CPU of each cluster: Silver (0), Gold (4), Prime (7) */
 #define KI_NR_CLUSTERS	3
 static const unsigned int ki_cluster_cpu[KI_NR_CLUSTERS] = { 0, 4, 7 };
+static unsigned int ki_user_max_freq[KI_NR_CLUSTERS]; /* 0 = profile default */
 
 struct ki_cluster_tune {
 	unsigned int up_us;		/* sugov up rate limit */
@@ -220,6 +230,7 @@ struct ki_cluster_tune {
 	unsigned int rtg_boost_freq;	/* kHz, 0 = disabled */
 	unsigned int floor_freq;	/* kHz, 0 = disabled */
 	unsigned int iowait_boost_max;	/* % (0 = disabled, 100 = full) */
+	unsigned int max_freq;		/* kHz, 0 = hardware maximum */
 };
 
 struct ki_profile_tune {
@@ -231,7 +242,6 @@ struct ki_profile_tune {
 	unsigned int up_migrate, down_migrate;
 	unsigned int grp_up_migrate, grp_down_migrate;
 	unsigned int window_stats_policy; /* 1 = MAX, 2 = MAX_RECENT_AVG */
-	int swappiness;
 	int wmark_scale;
 	int vfs_cache_pressure;
 };
@@ -244,7 +254,6 @@ static const struct ki_profile_tune ki_tunes[KI_PROFILE_MAX] = {
 	 * Ramp-up santai (up_us: 3ms Silver, 6ms Gold, 12ms Prime),
 	 * Drop kilat ke 300MHz idle (down_us: 1000us = 1ms) untuk memangkas konsumsi voltase.
 	 * Zero I/O wait boost (0%) untuk mencegah storage burst membangunkan CPU ke jam tinggi.
-	 * Swappiness 50 untuk menghemat daya pemrosesan CPU.
 	 */
 	[KI_PROFILE_BATTERY] = {
 		.cl = {
@@ -256,7 +265,7 @@ static const struct ki_profile_tune ki_tunes[KI_PROFILE_MAX] = {
 		.up_migrate = 95, .down_migrate = 85,
 		.grp_up_migrate = 98, .grp_down_migrate = 90,
 		.window_stats_policy = 2,
-		.swappiness = 50, .wmark_scale = 10, .vfs_cache_pressure = 70,
+		.wmark_scale = 10, .vfs_cache_pressure = 70,
 	},
 	/*
 	 * Balanced:
@@ -268,7 +277,7 @@ static const struct ki_profile_tune ki_tunes[KI_PROFILE_MAX] = {
 	 * Hispeed seimbang: Silver 1.21GHz, Gold 1.65GHz, Prime 1.80GHz pada load 75-85%.
 	 * Migrasi seimbang (up_migrate = 80, down_migrate = 70).
 	 * iowait_boost_max diredam (25% Silver, 15% Gold, 0% Prime) agar scroll video adem.
-	 * Swappiness = 80, Wmark = 20, vfs_cache_pressure = 80.
+	 * Wmark = 20, vfs_cache_pressure = 80.
 	 */
 	[KI_PROFILE_BALANCED] = {
 		.cl = {
@@ -280,7 +289,7 @@ static const struct ki_profile_tune ki_tunes[KI_PROFILE_MAX] = {
 		.up_migrate = 80, .down_migrate = 70,
 		.grp_up_migrate = 95, .grp_down_migrate = 85,
 		.window_stats_policy = 2,
-		.swappiness = 80, .wmark_scale = 20, .vfs_cache_pressure = 80,
+		.wmark_scale = 20, .vfs_cache_pressure = 80,
 	},
 	/*
 	 * Performance / Gaming Turbo (Optimized):
@@ -290,7 +299,7 @@ static const struct ki_profile_tune ki_tunes[KI_PROFILE_MAX] = {
 	 *  - Efficient gaming hispeeds (Gold 2.15G @ 60% load, Prime 2.65G @ 65% load),
 	 *    scaling naturally to 2.42G / 2.96G on heavy sustained spikes.
 	 *  - Clean cluster separation (up_migrate 65/50) isolates game threads from background noise.
-	 *  - MAX_RECENT_AVG window stats + swappiness 60 prevents zRAM stalls & micro-stutters.
+	 *  - MAX_RECENT_AVG window stats + wmark 20 prevents zRAM stalls & micro-stutters.
 	 *  - Thermal bypass active (thermal_throttle = false) to prevent FPS from capping at 30/31 FPS,
 	 *    while Thermal Auto-Guard stays vigilant at 46°C skin / 45°C batt / 85°C die.
 	 */
@@ -307,16 +316,105 @@ static const struct ki_profile_tune ki_tunes[KI_PROFILE_MAX] = {
 		.up_migrate = 65, .down_migrate = 50,
 		.grp_up_migrate = 75, .grp_down_migrate = 60,
 		.window_stats_policy = 2,
-		.swappiness = 60, .wmark_scale = 20, .vfs_cache_pressure = 80,
+		.wmark_scale = 20, .vfs_cache_pressure = 80,
 	},
 };
+
+bool ki_wifi_low_latency_enabled(void)
+{
+	return READ_ONCE(ki_wifi_low_latency_active) && READ_ONCE(ki_screen_on);
+}
+EXPORT_SYMBOL_GPL(ki_wifi_low_latency_enabled);
+
+static bool ki_wifi_should_enable(int mode, bool screen_on)
+{
+	int user = READ_ONCE(ki_user_wifi_low_latency);
+
+	if (!screen_on)
+		return false;
+	if (user >= 0)
+		return user != 0;
+	return mode == KI_PROFILE_PERFORMANCE;
+}
+
+static void ki_wifi_sync_state(int mode, bool screen_on)
+{
+	bool want = ki_wifi_should_enable(mode, screen_on);
+	void (*cb)(bool enable);
+
+	if (want == READ_ONCE(ki_wifi_low_latency_active))
+		return;
+
+	WRITE_ONCE(ki_wifi_low_latency_active, want);
+	mutex_lock(&ki_wifi_cb_mutex);
+	cb = ki_wifi_ll_cb;
+	if (cb)
+		cb(want);
+	mutex_unlock(&ki_wifi_cb_mutex);
+}
+
+int ki_wifi_low_latency_register_cb(void (*cb)(bool enable))
+{
+	bool cur;
+
+	if (!cb)
+		return -EINVAL;
+
+	mutex_lock(&ki_wifi_cb_mutex);
+	ki_wifi_ll_cb = cb;
+	cur = READ_ONCE(ki_wifi_low_latency_active);
+	cb(cur);
+	mutex_unlock(&ki_wifi_cb_mutex);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ki_wifi_low_latency_register_cb);
+
+void ki_wifi_low_latency_unregister_cb(void (*cb)(bool enable))
+{
+	mutex_lock(&ki_wifi_cb_mutex);
+	if (ki_wifi_ll_cb == cb)
+		ki_wifi_ll_cb = NULL;
+	mutex_unlock(&ki_wifi_cb_mutex);
+}
+EXPORT_SYMBOL_GPL(ki_wifi_low_latency_unregister_cb);
+
+static bool ki_gpu_perf_applied;	/* protected by ki_profile_mutex */
+
+static unsigned int ki_target_max(int i, int mode)
+{
+	unsigned int cap;
+	unsigned int user;
+	bool transient;
+
+	if (mode < 0 || mode >= KI_PROFILE_MAX)
+		mode = KI_PROFILE_BALANCED;
+
+	cap = ki_tunes[mode].cl[i].max_freq;
+	user = READ_ONCE(ki_user_max_freq[i]);
+	transient = (mode != READ_ONCE(current_profile_mode));
+
+	if (user && (!transient || !cap || user < cap))
+		return user;
+	return cap;
+}
+
+static bool ki_in_boot_settle;		/* protected by ki_profile_mutex */
 
 static int apply_ki_profile(int mode, bool force)
 {
 	const struct ki_profile_tune *t;
 	unsigned long flags;
+	bool screen_on;
+	bool busy = false;
+	bool enable_gpu_perf;
+	bool enable_thermal_throttle;
 	int err = 0;
 	int i;
+
+	if (!cpu_online(0) || !cpu_online(4) || !cpu_online(7)) {
+		pr_debug("ki_profile: cluster policy leaders offline, profile switch deferred\n");
+		return -EBUSY;
+	}
 
 	if (mode < 0 || mode >= KI_PROFILE_MAX)
 		mode = KI_PROFILE_BALANCED;
@@ -328,38 +426,62 @@ static int apply_ki_profile(int mode, bool force)
 		unsigned int cpu = ki_cluster_cpu[i];
 		const struct ki_cluster_tune *c = &t->cl[i];
 		int rc = sugov_set_cluster_rate_limits(cpu, c->up_us, c->down_us);
+		unsigned int target_max;
 
+		if (rc == -EBUSY) {
+			busy = true;
+			continue;
+		}
 		if (rc) {
 			pr_warn("ki_profile: cpu%u sugov not ready (%d), cpufreq limits skipped\n",
 				cpu, rc);
-			err = rc;
+			err |= BIT(i);
+			continue;
 		}
-		sugov_set_cluster_rtg_boost(cpu, c->rtg_boost_freq);
-		sugov_set_cluster_hispeed(cpu, c->hispeed_freq, c->hispeed_load);
-		sugov_set_cluster_floor(cpu, c->floor_freq);
-		sugov_set_cluster_iowait_boost(cpu, c->iowait_boost_max);
-		sugov_set_cluster_pl(cpu, t->pl);
+		if (sugov_set_cluster_rtg_boost(cpu, c->rtg_boost_freq) ||
+		    sugov_set_cluster_hispeed(cpu, c->hispeed_freq, c->hispeed_load) ||
+		    sugov_set_cluster_floor(cpu, c->floor_freq) ||
+		    sugov_set_cluster_iowait_boost(cpu, c->iowait_boost_max) ||
+		    sugov_set_cluster_pl(cpu, t->pl))
+			busy = true;
+
+		target_max = ki_target_max(i, mode);
+		if (ki_cpufreq_set_limits(cpu, 0, target_max) == -EBUSY)
+			busy = true;
 	}
 
-	kgsl_set_performance_mode(t->gpu_perf);
+	screen_on = READ_ONCE(ki_screen_on);
+	enable_gpu_perf = t->gpu_perf && screen_on;
+	if (enable_gpu_perf != ki_gpu_perf_applied || force) {
+		kgsl_set_performance_mode(enable_gpu_perf);
+		ki_gpu_perf_applied = enable_gpu_perf;
+	}
 	sched_set_updown_migrate(t->up_migrate, t->down_migrate);
 	sched_set_group_updown_migrate(t->grp_up_migrate, t->grp_down_migrate);
 	sched_set_boost(t->sched_boost);
 
 	sysctl_sched_window_stats_policy = t->window_stats_policy;
 
+	if (READ_ONCE(ki_user_thermal_throttle) >= 0)
+		enable_thermal_throttle = (READ_ONCE(ki_user_thermal_throttle) != 0) || !screen_on;
+	else
+		enable_thermal_throttle = t->thermal_throttle || !screen_on;
+
 	/* Atomic thermal & active mode state switch under spinlock */
 	spin_lock_irqsave(&ki_guard_lock, flags);
 	WRITE_ONCE(ki_active_mode, mode);
-	ki_thermal_throttle_enabled = t->thermal_throttle;
+	WRITE_ONCE(ki_thermal_throttle_enabled, enable_thermal_throttle);
 	ki_guard_tripped = false;
+	ki_guard_parked = false;
 	spin_unlock_irqrestore(&ki_guard_lock, flags);
 
-	/* Thermal auto-guard runs only while thermal bypass is active */
-	if (!t->thermal_throttle)
-		mod_delayed_work(system_power_efficient_wq, &ki_guard_work, 0);
+	/* Thermal auto-guard runs only while screen is on and thermal bypass is active */
+	if (!enable_thermal_throttle)
+		mod_delayed_work(system_highpri_wq, &ki_guard_work, 0);
 	else
-		cancel_delayed_work_sync(&ki_guard_work);
+		cancel_delayed_work(&ki_guard_work);
+
+	ki_wifi_sync_state(mode, screen_on);
 
 	/*
 	 * Update VM watermarks & idle floors only on explicit force switch (boot or user sysfs),
@@ -373,16 +495,17 @@ static int apply_ki_profile(int mode, bool force)
 			user_mode = KI_PROFILE_BALANCED;
 		ut = &ki_tunes[user_mode];
 
-		ki_cpufreq_reset_idle_floors(user_mode);
-		vm_swappiness = ut->swappiness;
+		if (ki_cpufreq_reset_idle_floors(user_mode))
+			busy = true;
 		watermark_scale_factor = ut->wmark_scale;
 		sysctl_compact_unevictable_allowed = 0;
-		sysctl_vfs_cache_pressure = ut->vfs_cache_pressure;
+		if (!ki_in_boot_settle || sysctl_vfs_cache_pressure == 100)
+			sysctl_vfs_cache_pressure = ut->vfs_cache_pressure;
 		setup_per_zone_wmarks();
 	}
 
 	pr_info("ki_profile: %s profile active\n", profile_names[mode]);
-	return err;
+	return busy ? -EBUSY : err;
 }
 
 /* Profile that should be applied given user choice, screen state, and power supply */
@@ -390,9 +513,8 @@ static int ki_effective_mode(void)
 {
 	int user_mode = READ_ONCE(current_profile_mode);
 
-	/* Never downgrade to Battery Saver if user explicitly selected Performance mode */
-	if (user_mode == KI_PROFILE_PERFORMANCE)
-		return KI_PROFILE_PERFORMANCE;
+	if (user_mode < 0 || user_mode >= KI_PROFILE_MAX)
+		user_mode = KI_PROFILE_BALANCED;
 
 	/*
 	 * If connected to external power / charging, do NOT throttle to Battery Saver
@@ -402,28 +524,113 @@ static int ki_effective_mode(void)
 	if (power_supply_is_system_supplied() > 0)
 		return user_mode;
 
-	if (ki_screen_off_battery && !READ_ONCE(ki_screen_on))
+	if (READ_ONCE(ki_screen_off_battery) && !READ_ONCE(ki_screen_on) && READ_ONCE(ki_battery_armed))
 		return KI_PROFILE_BATTERY;
 
 	return user_mode;
 }
 
+static bool ki_force_pending;		/* protected by ki_profile_mutex */
+static bool ki_apply_incomplete;	/* protected by ki_profile_mutex */
+
 /* Caller must hold ki_profile_mutex */
 static int ki_apply_effective(bool force)
 {
 	int mode = ki_effective_mode();
+	int ret;
+	bool screen_on = READ_ONCE(ki_screen_on);
+	bool want_thermal_throttle;
+	int user_throt = READ_ONCE(ki_user_thermal_throttle);
 
-	if (!force && mode == READ_ONCE(ki_active_mode))
+	if (user_throt >= 0)
+		want_thermal_throttle = (user_throt != 0) || !screen_on;
+	else
+		want_thermal_throttle = ki_tunes[mode].thermal_throttle || !screen_on;
+
+	force |= ki_force_pending;
+	if (!force && !ki_apply_incomplete && mode == READ_ONCE(ki_active_mode) &&
+	    (ki_tunes[mode].gpu_perf && screen_on) == ki_gpu_perf_applied &&
+	    ki_wifi_should_enable(mode, screen_on) == READ_ONCE(ki_wifi_low_latency_active) &&
+	    want_thermal_throttle == READ_ONCE(ki_thermal_throttle_enabled) &&
+	    !READ_ONCE(ki_guard_parked))
 		return 0;
 
-	return apply_ki_profile(mode, force);
+	ret = apply_ki_profile(mode, force);
+	ki_force_pending = force && (ret == -EBUSY);
+	ki_apply_incomplete = (ret != 0);
+	return ret;
+}
+
+/* Caller must hold ki_profile_mutex. Runs without touching cpufreq policies. */
+static void ki_teardown_screen_off_locked(void)
+{
+	unsigned long flags;
+
+	if (READ_ONCE(ki_screen_on))
+		return;
+
+	if (ki_gpu_perf_applied) {
+		kgsl_set_performance_mode(false);
+		ki_gpu_perf_applied = false;
+	}
+
+	spin_lock_irqsave(&ki_guard_lock, flags);
+	if (!READ_ONCE(ki_thermal_throttle_enabled) || ki_guard_tripped) {
+		WRITE_ONCE(ki_thermal_throttle_enabled, true);
+		ki_guard_tripped = false;
+		ki_guard_parked = false;
+	}
+	spin_unlock_irqrestore(&ki_guard_lock, flags);
+	cancel_delayed_work(&ki_guard_work);
+
+	ki_wifi_sync_state(ki_effective_mode(), false);
+}
+
+static void ki_screen_off_work_fn(struct work_struct *work)
+{
+	mutex_lock(&ki_profile_mutex);
+	ki_teardown_screen_off_locked();
+	mutex_unlock(&ki_profile_mutex);
+}
+
+static unsigned int ki_screen_retry;
+
+static void ki_screen_requeue(void)
+{
+	if (READ_ONCE(ki_screen_on)) {
+		if (ki_screen_retry++ < 20)
+			queue_delayed_work(system_highpri_wq, &ki_screen_work,
+					   msecs_to_jiffies(50));
+	} else {
+		ki_screen_retry = 0;
+	}
 }
 
 static void ki_screen_work_fn(struct work_struct *work)
 {
+	int ret;
+
+	if (!cpu_online(0) || !cpu_online(4) || !cpu_online(7)) {
+		if (!READ_ONCE(ki_screen_on)) {
+			mutex_lock(&ki_profile_mutex);
+			ki_teardown_screen_off_locked();
+			mutex_unlock(&ki_profile_mutex);
+		}
+		ki_screen_requeue();
+		return;
+	}
+
+	if (!READ_ONCE(ki_screen_on))
+		WRITE_ONCE(ki_battery_armed, true);
+
 	mutex_lock(&ki_profile_mutex);
-	ki_apply_effective(false);
+	ret = ki_apply_effective(false);
 	mutex_unlock(&ki_profile_mutex);
+
+	if (ret == -EBUSY)
+		ki_screen_requeue();
+	else
+		ki_screen_retry = 0;
 }
 
 static int ki_display_notifier_cb(struct notifier_block *nb,
@@ -441,6 +648,8 @@ static int ki_display_notifier_cb(struct notifier_block *nb,
 	if (val == MSM_DRM_EARLY_EVENT_BLANK && blank == MSM_DRM_BLANK_UNBLANK) {
 		if (!READ_ONCE(ki_screen_on)) {
 			WRITE_ONCE(ki_screen_on, true);
+			WRITE_ONCE(ki_battery_armed, false);
+			WRITE_ONCE(ki_screen_retry, 0);
 			mod_delayed_work(system_highpri_wq, &ki_screen_work, 0);
 		}
 		return NOTIFY_OK;
@@ -453,6 +662,8 @@ static int ki_display_notifier_cb(struct notifier_block *nb,
 	case MSM_DRM_BLANK_UNBLANK:
 		if (!READ_ONCE(ki_screen_on)) {
 			WRITE_ONCE(ki_screen_on, true);
+			WRITE_ONCE(ki_battery_armed, false);
+			WRITE_ONCE(ki_screen_retry, 0);
 			mod_delayed_work(system_highpri_wq, &ki_screen_work, 0);
 		}
 		break;
@@ -462,15 +673,18 @@ static int ki_display_notifier_cb(struct notifier_block *nb,
 	case MSM_DRM_BLANK_SUSPEND:
 	case MSM_DRM_BLANK_POWERDOWN:
 		if (READ_ONCE(ki_screen_on)) {
+			WRITE_ONCE(ki_battery_armed, false);
 			WRITE_ONCE(ki_screen_on, false);
+			queue_work(system_power_efficient_wq, &ki_screen_off_work);
 			mod_delayed_work(system_power_efficient_wq, &ki_screen_work,
 					 msecs_to_jiffies(KI_SCREEN_OFF_DELAY_MS));
 		}
 		break;
 	default:
-		/* Any active display state restores screen on immediately */
 		if (!READ_ONCE(ki_screen_on)) {
 			WRITE_ONCE(ki_screen_on, true);
+			WRITE_ONCE(ki_battery_armed, false);
+			WRITE_ONCE(ki_screen_retry, 0);
 			mod_delayed_work(system_highpri_wq, &ki_screen_work, 0);
 		}
 		break;
@@ -483,20 +697,36 @@ static struct notifier_block ki_display_nb = {
 	.notifier_call = ki_display_notifier_cb,
 };
 
+static struct delayed_work ki_psy_work;
+
+static void ki_psy_work_fn(struct work_struct *work)
+{
+	if (READ_ONCE(ki_screen_on) || !READ_ONCE(ki_screen_off_battery))
+		return;
+
+	mutex_lock(&ki_profile_mutex);
+	ki_apply_effective(false);
+	mutex_unlock(&ki_profile_mutex);
+}
+
 static int ki_psy_notifier_cb(struct notifier_block *nb,
 			      unsigned long event, void *data)
 {
 	struct power_supply *psy = data;
 
+	if (READ_ONCE(ki_screen_on) || !READ_ONCE(ki_screen_off_battery))
+		return NOTIFY_OK;
+
 	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc || !psy->desc->name)
 		return NOTIFY_OK;
 
-	if (!strcmp(psy->desc->name, "battery") || !strcmp(psy->desc->name, "usb")) {
-		if (!READ_ONCE(ki_screen_on)) {
-			mod_delayed_work(system_power_efficient_wq, &ki_screen_work,
-					 msecs_to_jiffies(1000));
-		}
-	}
+	/*
+	 * Only handle USB charger plug/unplug while screen is off and screen_off_battery
+	 * is enabled, ignoring periodic battery gauge ADC events.
+	 */
+	if (strcmp(psy->desc->name, "usb") == 0)
+		queue_delayed_work(system_power_efficient_wq, &ki_psy_work, 0);
+
 	return NOTIFY_OK;
 }
 
@@ -507,6 +737,19 @@ static struct notifier_block ki_psy_nb = {
 static ssize_t mode_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(current_profile_mode));
+}
+
+/* Caller must hold ki_profile_mutex */
+static void ki_user_set_mode(int val)
+{
+	if (val == READ_ONCE(current_profile_mode))
+		return;
+	WRITE_ONCE(current_profile_mode, val);
+	if (ki_apply_effective(true) == -EBUSY) {
+		WRITE_ONCE(ki_screen_retry, 0);
+		queue_delayed_work(system_highpri_wq, &ki_screen_work,
+				   msecs_to_jiffies(100));
+	}
 }
 
 static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
@@ -521,10 +764,7 @@ static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
 		return -EINVAL;
 
 	mutex_lock(&ki_profile_mutex);
-	if (val != READ_ONCE(current_profile_mode)) {
-		WRITE_ONCE(current_profile_mode, val);
-		ki_apply_effective(true);
-	}
+	ki_user_set_mode(val);
 	mutex_unlock(&ki_profile_mutex);
 
 	return count;
@@ -557,7 +797,7 @@ static ssize_t active_profile_show(struct kobject *kobj, struct kobj_attribute *
 
 static ssize_t screen_off_battery_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%d\n", ki_screen_off_battery ? 1 : 0);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(ki_screen_off_battery) ? 1 : 0);
 }
 
 static ssize_t screen_off_battery_store(struct kobject *kobj, struct kobj_attribute *attr,
@@ -569,11 +809,16 @@ static ssize_t screen_off_battery_store(struct kobject *kobj, struct kobj_attrib
 		return -EINVAL;
 
 	mutex_lock(&ki_profile_mutex);
-	ki_screen_off_battery = val;
+	WRITE_ONCE(ki_screen_off_battery, val);
 	ki_apply_effective(false);
 	mutex_unlock(&ki_profile_mutex);
 
 	return count;
+}
+
+static ssize_t screen_state_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(ki_screen_on) ? 1 : 0);
 }
 
 static ssize_t thermal_throttle_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
@@ -581,16 +826,183 @@ static ssize_t thermal_throttle_show(struct kobject *kobj, struct kobj_attribute
 	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(ki_thermal_throttle_enabled) ? 1 : 0);
 }
 
+static ssize_t thermal_throttle_store(struct kobject *kobj, struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	int val;
+	bool want;
+	bool bval;
+	unsigned long flags;
+	bool screen_on;
+	char kbuf[16];
+	char *trimmed;
+
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	memcpy(kbuf, buf, count);
+	kbuf[count] = '\0';
+	trimmed = strim(kbuf);
+
+	if (!strcasecmp(trimmed, "auto") || !strcmp(trimmed, "-1")) {
+		val = -1;
+	} else if (!kstrtobool(trimmed, &bval)) {
+		val = bval ? 1 : 0;
+	} else {
+		return -EINVAL;
+	}
+
+	mutex_lock(&ki_profile_mutex);
+	WRITE_ONCE(ki_user_thermal_throttle, val);
+	screen_on = READ_ONCE(ki_screen_on);
+	if (val >= 0)
+		want = (val != 0) || !screen_on;
+	else
+		want = ki_tunes[ki_effective_mode()].thermal_throttle || !screen_on;
+
+	spin_lock_irqsave(&ki_guard_lock, flags);
+	WRITE_ONCE(ki_thermal_throttle_enabled, want);
+	ki_guard_tripped = false;
+	ki_guard_parked = false;
+	spin_unlock_irqrestore(&ki_guard_lock, flags);
+
+	if (!want)
+		mod_delayed_work(system_highpri_wq, &ki_guard_work, 0);
+	else
+		cancel_delayed_work(&ki_guard_work);
+
+	mutex_unlock(&ki_profile_mutex);
+
+	pr_info("ki_profile: thermal_throttle user set to %d (active=%d)\n",
+		val, READ_ONCE(ki_thermal_throttle_enabled));
+	return count;
+}
+
+static ssize_t wifi_low_latency_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(ki_user_wifi_low_latency));
+}
+
+static ssize_t wifi_low_latency_store(struct kobject *kobj,
+				      struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	int val;
+	char *trimmed;
+	char kbuf[16];
+
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	memcpy(kbuf, buf, count);
+	kbuf[count] = '\0';
+	trimmed = strim(kbuf);
+
+	if (!strcasecmp(trimmed, "auto"))
+		val = -1;
+	else if (kstrtoint(trimmed, 10, &val) || val < -1 || val > 1)
+		return -EINVAL;
+
+	mutex_lock(&ki_profile_mutex);
+	WRITE_ONCE(ki_user_wifi_low_latency, val);
+	ki_wifi_sync_state(ki_effective_mode(), READ_ONCE(ki_screen_on));
+	mutex_unlock(&ki_profile_mutex);
+
+	pr_info("ki_profile: wifi_low_latency set to %d (active=%d)\n",
+		val, ki_wifi_low_latency_enabled());
+	return count;
+}
+
+static ssize_t ki_max_freq_store(int i, const char *buf, size_t count)
+{
+	unsigned int val;
+	int ret;
+
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+
+	if (val && val < 300000)	/* below lowest valid SM8150 CPU OPP */
+		return -EINVAL;
+
+	mutex_lock(&ki_profile_mutex);
+	WRITE_ONCE(ki_user_max_freq[i], val);
+	ret = ki_cpufreq_set_limits(ki_cluster_cpu[i], 0,
+				    ki_target_max(i, ki_effective_mode()));
+	if (ret == -EBUSY) {
+		ki_apply_incomplete = true;
+		WRITE_ONCE(ki_screen_retry, 0);
+		queue_delayed_work(system_highpri_wq, &ki_screen_work,
+				   msecs_to_jiffies(100));
+	}
+	mutex_unlock(&ki_profile_mutex);
+	/* value is stored either way; -EBUSY tells the writer retry is queued */
+	return ret == -EBUSY ? ret : (ssize_t)count;
+}
+
+static ssize_t max_freq_silver_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	unsigned int val = ki_cpufreq_get_max(ki_cluster_cpu[0]);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", val);
+}
+
+static ssize_t max_freq_silver_store(struct kobject *kobj, struct kobj_attribute *attr,
+				     const char *buf, size_t count)
+{
+	return ki_max_freq_store(0, buf, count);
+}
+
+static ssize_t max_freq_gold_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	unsigned int val = ki_cpufreq_get_max(ki_cluster_cpu[1]);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", val);
+}
+
+static ssize_t max_freq_gold_store(struct kobject *kobj, struct kobj_attribute *attr,
+				   const char *buf, size_t count)
+{
+	return ki_max_freq_store(1, buf, count);
+}
+
+static ssize_t max_freq_prime_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	unsigned int val = ki_cpufreq_get_max(ki_cluster_cpu[2]);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", val);
+}
+
+static ssize_t max_freq_prime_store(struct kobject *kobj, struct kobj_attribute *attr,
+				    const char *buf, size_t count)
+{
+	return ki_max_freq_store(2, buf, count);
+}
+
+static ssize_t reapply_store(struct kobject *kobj, struct kobj_attribute *attr,
+			     const char *buf, size_t count)
+{
+	int ret;
+
+	mutex_lock(&ki_profile_mutex);
+	ret = ki_apply_effective(true);
+	mutex_unlock(&ki_profile_mutex);
+
+	if (ret > 0)		/* bitmask of failed sugov clusters, not byte count */
+		ret = -EAGAIN;
+	return ret < 0 ? ret : (ssize_t)count;
+}
+
 static struct kobj_attribute mode_attr = __ATTR_RW(mode);
 static struct kobj_attribute current_profile_attr = __ATTR_RO(current_profile);
 static struct kobj_attribute available_modes_attr = __ATTR_RO(available_modes);
-static struct kobj_attribute thermal_throttle_attr = __ATTR_RO(thermal_throttle);
+static struct kobj_attribute thermal_throttle_attr = __ATTR_RW(thermal_throttle);
+static struct kobj_attribute wifi_low_latency_attr = __ATTR_RW(wifi_low_latency);
 static struct kobj_attribute active_profile_attr = __ATTR_RO(active_profile);
 static struct kobj_attribute screen_off_battery_attr = __ATTR_RW(screen_off_battery);
+static struct kobj_attribute max_freq_silver_attr = __ATTR_RW(max_freq_silver);
+static struct kobj_attribute max_freq_gold_attr = __ATTR_RW(max_freq_gold);
+static struct kobj_attribute max_freq_prime_attr = __ATTR_RW(max_freq_prime);
+static struct kobj_attribute screen_state_attr = __ATTR_RO(screen_state);
+static struct kobj_attribute reapply_attr = __ATTR_WO(reapply);
 
 /*
- * Non-root userspace control interface via /proc/ki_profile
- * Allows Termux, Tasker, shell scripts, and unprivileged apps to switch profiles.
+ * Userspace control interface via /proc/ki_profile (0644)
  */
 static ssize_t ki_profile_proc_read(struct file *file, char __user *buf,
 		size_t count, loff_t *ppos)
@@ -600,18 +1012,11 @@ static ssize_t ki_profile_proc_read(struct file *file, char __user *buf,
 	int mode = READ_ONCE(current_profile_mode);
 	const char *name = "unknown";
 
-	if (*ppos != 0)
-		return 0;
-
 	if (mode >= 0 && mode < KI_PROFILE_MAX)
 		name = profile_names[mode];
 
 	len = scnprintf(kbuf, sizeof(kbuf), "%d (%s)\n", mode, name);
-	if (copy_to_user(buf, kbuf, len))
-		return -EFAULT;
-
-	*ppos += len;
-	return len;
+	return simple_read_from_buffer(buf, count, ppos, kbuf, len);
 }
 
 static ssize_t ki_profile_proc_write(struct file *file, const char __user *buf,
@@ -644,10 +1049,7 @@ static ssize_t ki_profile_proc_write(struct file *file, const char __user *buf,
 	}
 
 	mutex_lock(&ki_profile_mutex);
-	if (val != READ_ONCE(current_profile_mode)) {
-		WRITE_ONCE(current_profile_mode, val);
-		ki_apply_effective(true);
-	}
+	ki_user_set_mode(val);
 	mutex_unlock(&ki_profile_mutex);
 
 	return count;
@@ -665,33 +1067,70 @@ static struct attribute *ki_profile_attrs[] = {
 	&current_profile_attr.attr,
 	&available_modes_attr.attr,
 	&thermal_throttle_attr.attr,
+	&wifi_low_latency_attr.attr,
 	&active_profile_attr.attr,
 	&screen_off_battery_attr.attr,
+	&max_freq_silver_attr.attr,
+	&max_freq_gold_attr.attr,
+	&max_freq_prime_attr.attr,
+	&screen_state_attr.attr,
+	&reapply_attr.attr,
 	NULL,
 };
 
-static umode_t ki_profile_is_visible(struct kobject *kobj, struct attribute *attr, int n)
-{
-	if (attr == &mode_attr.attr || attr == &screen_off_battery_attr.attr)
-		return 0644;
-	return attr->mode; /* 0444 for RO attrs */
-}
-
 static const struct attribute_group ki_profile_attr_group = {
 	.attrs = ki_profile_attrs,
-	.is_visible = ki_profile_is_visible,
 };
 
 static struct kobject *ki_profile_kobj;
 static struct delayed_work ki_profile_delayed_work;
 static int boot_settle_retries;
 
+/*
+ * TWRP/OrangeFox have no PowerHAL or top-app boost, so their single-threaded
+ * UI stays on a LITTLE core under schedutil and lags.
+ */
+static struct delayed_work ki_recovery_work;
+static int ki_recovery_retries;
+
+static void ki_recovery_work_fn(struct work_struct *work)
+{
+	int i, err = 0;
+
+	for (i = 0; i < KI_NR_CLUSTERS; i++) {
+		unsigned int cpu = ki_cluster_cpu[i];
+		unsigned int freq = ki_tunes[KI_PROFILE_BALANCED].cl[i].max_freq;
+
+		if (!freq)
+			freq = ki_cpufreq_get_max(cpu);
+		if (freq && ki_cpufreq_set_limits(cpu, freq, freq) == -EBUSY)
+			err = -EBUSY;
+	}
+
+	if (err && ki_recovery_retries++ < 10) {
+		schedule_delayed_work(&ki_recovery_work, msecs_to_jiffies(500));
+		return;
+	}
+	pr_info("ki_profile: recovery boot, clusters pinned at Balanced max%s\n",
+		err ? " (partial)" : "");
+}
+
+static bool __init ki_is_recovery_boot(void)
+{
+	if (strstr(saved_command_line, "androidboot.mode=recovery"))
+		return true;
+	return strstr(saved_command_line, "androidboot.slot_suffix=") &&
+	       !strstr(saved_command_line, "androidboot.force_normal_boot=1");
+}
+
 static void ki_profile_delayed_work_fn(struct work_struct *work)
 {
 	int err;
 
 	mutex_lock(&ki_profile_mutex);
+	ki_in_boot_settle = true;
 	err = ki_apply_effective(true);
+	ki_in_boot_settle = false;
 	mutex_unlock(&ki_profile_mutex);
 
 	if (err && boot_settle_retries < 6) {
@@ -702,7 +1141,9 @@ static void ki_profile_delayed_work_fn(struct work_struct *work)
 		return;
 	}
 
-	{
+	if (err) {
+		pr_warn("ki_profile: Boot settlement gave up, err=%d\n", err);
+	} else {
 		int active = ki_get_active_profile();
 		const char *active_name = (active >= 0 && active < KI_PROFILE_MAX) ?
 					  profile_names[active] : "unknown";
@@ -719,6 +1160,8 @@ static int __init ki_profile_init(void)
 	/* 1. Initialize all delayed work queues BEFORE creating sysfs */
 	INIT_DELAYED_WORK(&ki_guard_work, ki_guard_work_fn);
 	INIT_DELAYED_WORK(&ki_screen_work, ki_screen_work_fn);
+	INIT_WORK(&ki_screen_off_work, ki_screen_off_work_fn);
+	INIT_DELAYED_WORK(&ki_psy_work, ki_psy_work_fn);
 	INIT_DELAYED_WORK(&ki_profile_delayed_work, ki_profile_delayed_work_fn);
 
 	/* 2. Create kobject and sysfs group */
@@ -735,8 +1178,16 @@ static int __init ki_profile_init(void)
 		return rc;
 	}
 
-	/* Non-root unprivileged interface */
-	proc_create("ki_profile", 0666, NULL, &ki_profile_proc_fops);
+	/* Control interface via /proc/ki_profile (0644: root RW, user RO) */
+	if (!proc_create("ki_profile", 0644, NULL, &ki_profile_proc_fops))
+		pr_warn("ki_profile: Failed to create /proc/ki_profile entry\n");
+
+	/* Recovery: skip profiles and notifiers, just keep the UI fast */
+	if (ki_is_recovery_boot()) {
+		INIT_DELAYED_WORK(&ki_recovery_work, ki_recovery_work_fn);
+		schedule_delayed_work(&ki_recovery_work, 0);
+		return 0;
+	}
 
 	/* 3. Apply default profile */
 	mutex_lock(&ki_profile_mutex);
